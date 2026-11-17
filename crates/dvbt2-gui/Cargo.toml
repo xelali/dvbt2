@@ -1,0 +1,21 @@
+[package]
+name = "dvbt2-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+description = "DVB-T2 receiver GUI: video preview, signal analysis, tuning"
+
+[dependencies]
+dvbt2 = { version = "0.1.0", path = "../..", features = ["file"] }
+airspy-net = { version = "0.1.0", path = "../airspy-net" }
+mpegts = { version = "0.1.0", path = "../mpegts" }
+teletext = { version = "0.1.0", path = "../teletext" }
+mpv-player = { version = "0.1.0", path = "../mpv-player" }
+eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui_plot = "0.37.0"
+crossbeam-channel = "0.5.17"
+log = "0.4.29"
+num-complex = "0.4.6"
+rustfft = "6.4.1"

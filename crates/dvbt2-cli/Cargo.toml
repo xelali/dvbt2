@@ -1,0 +1,17 @@
+[package]
+name = "dvbt2-cli"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+rust-version = "1.88"
+description = "DVB-T2 decoder command line tool: I/Q samples (file or stream) in, MPEG transport stream out"
+
+[[bin]]
+name = "dvbt2-decode"
+path = "src/main.rs"
+
+[dependencies]
+dvbt2 = { version = "0.1.0", path = "../..", features = ["file"] }
+crossbeam-channel = "0.5.17"
+log = "0.4.29"

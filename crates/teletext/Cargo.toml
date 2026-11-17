@@ -1,0 +1,13 @@
+[package]
+name = "teletext"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+description = "Teletext from a DVB transport stream: pages, subtitles, character sets, level 1.5 display"
+
+[dependencies]
+
+[dev-dependencies]
+mpegts = { version = "0.1.0", path = "../mpegts" }

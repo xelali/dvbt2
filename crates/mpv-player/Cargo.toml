@@ -1,0 +1,13 @@
+[package]
+name = "mpv-player"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+description = "Embedded libmpv playback of a live byte stream: audio-clock synchronised video frames in memory, live latency control"
+
+[dependencies]
+
+[dev-dependencies]
+mpegts = { version = "0.1.0", path = "../mpegts" }

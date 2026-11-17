@@ -1,0 +1,10 @@
+[package]
+name = "airspy-net"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+description = "Client for tools/airspy_tcp: Airspy I/Q samples over TCP, with remote tuning"
+
+[dependencies]

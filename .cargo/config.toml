@@ -1,0 +1,2 @@
+# Use the target default CPU for portable builds.
+# For distributable binaries with local paths removed, use tools/release.py.

@@ -1,0 +1,10 @@
+[package]
+name = "mpegts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+include = ["/Cargo.toml", "/src/**", "/examples/*.rs"]
+description = "MPEG transport stream service information: PAT, PMT, SDT, EIT present/following"
+
+[dependencies]

@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180mm" height="80mm" viewBox="0 0 1620 720">
+<defs>
+  <marker id="arrow" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="8" markerHeight="6.4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M 0 0 L 10 4 L 0 8 Z" fill="#111"/></marker>
+</defs>
+<rect width="1620" height="720" fill="white"/>
+<g fill="none" stroke="#111" stroke-width="1.9" stroke-linejoin="miter" stroke-linecap="butt">
+
+<rect x="120" y="220" width="200" height="72" fill="white"/>
+<text x="220.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="220.0" y="250.5">DC offset</tspan>
+<tspan x="220.0" y="277.5">removal</tspan>
+</text>
+<rect x="360" y="220" width="200" height="72" fill="white"/>
+<text x="460.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="460.0" y="250.5">Carrier-frequency</tspan>
+<tspan x="460.0" y="277.5">correction</tspan>
+</text>
+<rect x="600" y="220" width="200" height="72" fill="white"/>
+<text x="700.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="700.0" y="250.5">Sample-rate</tspan>
+<tspan x="700.0" y="277.5">conversion</tspan>
+</text>
+<rect x="840" y="220" width="200" height="72" fill="white"/>
+<text x="940.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="940.0" y="250.5">P1/P2</tspan>
+<tspan x="940.0" y="277.5">synchronization</tspan>
+</text>
+<rect x="1080" y="220" width="200" height="72" fill="white"/>
+<text x="1180.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1180.0" y="250.5">GI removal</tspan>
+<tspan x="1180.0" y="277.5">&amp; FFT</tspan>
+</text>
+<rect x="1320" y="220" width="200" height="72" fill="white"/>
+<text x="1420.0" y="264.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1420.0" y="250.5">Channel estimation</tspan>
+<tspan x="1420.0" y="277.5">&amp; equalization</tspan>
+</text>
+<rect x="120" y="440" width="200" height="72" fill="white"/>
+<text x="220.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="220.0" y="470.5">Rotated-QAM</tspan>
+<tspan x="220.0" y="497.5">soft demapping</tspan>
+</text>
+<rect x="360" y="440" width="200" height="72" fill="white"/>
+<text x="460.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="460.0" y="470.5">Cyclic Q-delay</tspan>
+<tspan x="460.0" y="497.5">compensation</tspan>
+</text>
+<rect x="600" y="440" width="200" height="72" fill="white"/>
+<text x="700.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="700.0" y="470.5">Cell</tspan>
+<tspan x="700.0" y="497.5">deinterleaving</tspan>
+</text>
+<rect x="840" y="440" width="200" height="72" fill="white"/>
+<text x="940.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="940.0" y="470.5">Time</tspan>
+<tspan x="940.0" y="497.5">deinterleaving</tspan>
+</text>
+<rect x="1080" y="440" width="200" height="72" fill="white"/>
+<text x="1180.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1180.0" y="470.5">PLP</tspan>
+<tspan x="1180.0" y="497.5">extraction</tspan>
+</text>
+<rect x="1320" y="440" width="200" height="72" fill="white"/>
+<text x="1420.0" y="484.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1420.0" y="470.5">Frequency</tspan>
+<tspan x="1420.0" y="497.5">deinterleaving</tspan>
+</text>
+<rect x="120" y="610" width="200" height="72" fill="white"/>
+<text x="220.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="220.0" y="640.5">Bit</tspan>
+<tspan x="220.0" y="667.5">deinterleaving</tspan>
+</text>
+<rect x="360" y="610" width="200" height="72" fill="white"/>
+<text x="460.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="460.0" y="640.5">LDPC</tspan>
+<tspan x="460.0" y="667.5">decoding</tspan>
+</text>
+<rect x="600" y="610" width="200" height="72" fill="white"/>
+<text x="700.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="700.0" y="640.5">BCH</tspan>
+<tspan x="700.0" y="667.5">decoding</tspan>
+</text>
+<rect x="840" y="610" width="200" height="72" fill="white"/>
+<text x="940.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="940.0" y="640.5">BB</tspan>
+<tspan x="940.0" y="667.5">descrambling</tspan>
+</text>
+<rect x="1080" y="610" width="200" height="72" fill="white"/>
+<text x="1180.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1180.0" y="640.5">BBFRAME / TS</tspan>
+<tspan x="1180.0" y="667.5">reconstruction</tspan>
+</text>
+<rect x="1320" y="610" width="200" height="72" fill="white"/>
+<text x="1420.0" y="654.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1420.0" y="640.5">MPEG-TS</tspan>
+<tspan x="1420.0" y="667.5">output</tspan>
+</text>
+<text x="34" y="264" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="25" text-anchor="middle" font-style="italic">
+<tspan x="34" y="264">I/Q</tspan>
+</text>
+<path d="M 60 256 L 120 256" marker-end="url(#arrow)"/>
+<path d="M 320 256 L 360 256" marker-end="url(#arrow)"/>
+<path d="M 560 256 L 600 256" marker-end="url(#arrow)"/>
+<path d="M 800 256 L 840 256" marker-end="url(#arrow)"/>
+<path d="M 1040 256 L 1080 256" marker-end="url(#arrow)"/>
+<path d="M 1280 256 L 1320 256" marker-end="url(#arrow)"/>
+<path d="M 1520 256 L 1570 256 L 1570 476 L 1520 476" marker-end="url(#arrow)"/>
+<path d="M 1320 476 L 1280 476" marker-end="url(#arrow)"/>
+<path d="M 1080 476 L 1040 476" marker-end="url(#arrow)"/>
+<path d="M 840 476 L 800 476" marker-end="url(#arrow)"/>
+<path d="M 600 476 L 560 476" marker-end="url(#arrow)"/>
+<path d="M 360 476 L 320 476" marker-end="url(#arrow)"/>
+<path d="M 120 476 L 70 476 L 70 646 L 120 646" marker-end="url(#arrow)"/>
+<path d="M 320 646 L 360 646" marker-end="url(#arrow)"/>
+<path d="M 560 646 L 600 646" marker-end="url(#arrow)"/>
+<path d="M 800 646 L 840 646" marker-end="url(#arrow)"/>
+<path d="M 1040 646 L 1080 646" marker-end="url(#arrow)"/>
+<path d="M 1280 646 L 1320 646" marker-end="url(#arrow)"/>
+<rect x="390" y="70" width="360" height="64" fill="white"/>
+<text x="570.0" y="110.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="570.0" y="110">CFO / SCO tracking</tspan>
+</text>
+<path d="M 1420 220 L 1420 32 L 570 32 L 570 70" stroke-dasharray="7 5" marker-end="url(#arrow)"/>
+<path d="M 570 134 L 570 174" stroke-dasharray="7 5"/>
+<path d="M 570 174 L 460 174 L 460 220" stroke-dasharray="7 5" marker-end="url(#arrow)"/>
+<path d="M 570 174 L 700 174 L 700 220" stroke-dasharray="7 5" marker-end="url(#arrow)"/>
+<circle cx="570" cy="174" r="3" fill="#111" stroke="none"/>
+<text x="430" y="205" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="20" text-anchor="middle">
+<tspan x="430" y="205">CFO</tspan>
+</text>
+<text x="730" y="205" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="20" text-anchor="middle">
+<tspan x="730" y="205">SCO</tspan>
+</text>
+<rect x="1080" y="334" width="200" height="60" fill="white"/>
+<text x="1180.0" y="372.0" fill="#111" stroke="none" font-family="Times New Roman, Times, serif" font-size="24" text-anchor="middle">
+<tspan x="1180.0" y="358.5">L1 signalling</tspan>
+<tspan x="1180.0" y="385.5">decoding</tspan>
+</text>
+<path d="M 1420 292 L 1420 315 L 1180 315 L 1180 334" marker-end="url(#arrow)"/>
+<path d="M 1180 394 L 1180 440" stroke-dasharray="7 5" marker-end="url(#arrow)"/>
+</g></svg>
