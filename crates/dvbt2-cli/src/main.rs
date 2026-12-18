@@ -118,6 +118,7 @@ fn main() {
         }
     };
 
+    keep_memory();
     let t0 = Instant::now();
     let (tx, rx) = crossbeam_channel::bounded::<FrameCells>(2);
     let fec = std::thread::spawn(move || {
@@ -292,5 +293,24 @@ impl Write for UdpSink {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Has the allocator keep the buffers of the symbols (some 100 kB each, hundreds per frame) instead
+/// of returning them to the system: mapping and clearing their pages again costs more than
+/// what is done with some of them.
+fn keep_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: glibc's documented interface; a refused value changes nothing
+        unsafe {
+            mallopt(M_TRIM_THRESHOLD, 512 << 20);
+            mallopt(M_MMAP_THRESHOLD, 32 << 20);
+        }
     }
 }
