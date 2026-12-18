@@ -10,13 +10,14 @@
 
 ## Performance
 
-The receiver schedules mixing, resampling and the FFT for each data symbol as its samples arrive. The worker pool prioritizes these jobs and equalization over decoding earlier frames. The decoder uses packed cells and 8-bit LDPC messages.
+The receiver schedules mixing, resampling and the FFT for each data symbol as its samples arrive. The worker pool prioritizes these jobs and equalization over decoding earlier frames. The FFT uses `rustfft` on x86_64 and a four-step transform on other architectures. The decoder uses packed cells and 8-bit LDPC messages.
 
 The following file benchmarks include startup time for a 20 s recording at 10 MS/s (32K FFT, 256-QAM, rate 3/5).
 
 | Processor | Strong signal (25 dB MER) | Near threshold (18 dB MER) |
 | --- | ---: | ---: |
-| Core Ultra 7 270K Plus (24 cores) | 1.05 s | 1.8 s |
+| Core Ultra 7 270K Plus (24 cores) | 1.0 s | 1.8 s |
+| Core Ultra 7 270K Plus (one core) | 7.8 s | Unmeasured |
 | RK3572 (8 cores) | 16.2 s | Slower than real time |
 
 The RK3572 kept up with playback down to about 22.5 dB MER in this mode. Weaker signals required more LDPC iterations. Live input on this board has yet to be tested.

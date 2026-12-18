@@ -1,6 +1,8 @@
-//! FFT of an OFDM symbol, arranged for small caches.
+//! FFT of an OFDM symbol.
 //!
-//! A transform of N = N1 N2 points in two steps (Bailey): N2 transforms of N1 points down the
+//! [`SymbolFft`] is rustfft on x86_64, where its AVX code is several times faster, and [`FourStepFft`] on other processors.
+//!
+//! [`FourStepFft`] is arranged for small caches: a transform of N = N1 N2 points in two steps (Bailey): N2 transforms of N1 points down the
 //! columns of the input seen as an N1 x N2 matrix, twiddle factors, and N1 transforms of N2 points
 //! along the rows. Four columns (or rows) are copied to a small buffer and transformed
 //! together, one per vector lane, so everything but the three passes over the data itself
@@ -155,8 +157,56 @@ fn unit(x: f64) -> Complex32 {
     Complex32::new(a.cos() as f32, a.sin() as f32)
 }
 
-/// Forward FFT of `n` points with unitary scaling.
-pub struct SymbolFft {
+/// The FFT of the receiver: the fastest one for the processor.
+#[cfg(not(target_arch = "x86_64"))]
+pub type SymbolFft = FourStepFft;
+/// The FFT of the receiver: the fastest one for the processor.
+#[cfg(target_arch = "x86_64")]
+pub type SymbolFft = LibraryFft;
+
+/// Forward FFT of `n` points with unitary scaling, by rustfft.
+#[cfg(target_arch = "x86_64")]
+pub struct LibraryFft {
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    gain: f32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl LibraryFft {
+    /// `n`: any size.
+    pub fn new(n: usize) -> LibraryFft {
+        LibraryFft { fft: rustfft::FftPlanner::new().plan_fft_forward(n), gain: 1.0 / (n as f32).sqrt() }
+    }
+
+    /// Transform size.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.fft.len()
+    }
+
+    /// `count` bins of the spectrum of `x` from bin `first` on (cyclic), scaled by 1 / sqrt(n).
+    pub fn bins(&self, x: &[Complex32], first: usize, count: usize) -> Vec<Complex32> {
+        thread_local! {
+            static WORK: std::cell::RefCell<Vec<Complex32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (n, scratch) = (self.len(), self.fft.get_inplace_scratch_len());
+        assert!(x.len() == n && count <= n);
+        WORK.with(|w| {
+            let w = &mut *w.borrow_mut();
+            if w.len() < n + scratch {
+                w.resize(n + scratch, Complex32::default());
+            }
+            let (y, scratch) = w[..n + scratch].split_at_mut(n);
+            y.copy_from_slice(x);
+            self.fft.process_with_scratch(y, scratch);
+            let (wrapped, from_first) = y.split_at(first % n);
+            from_first.iter().chain(wrapped).take(count).map(|v| v * self.gain).collect()
+        })
+    }
+}
+
+/// Forward FFT of `n` points with unitary scaling, in four steps.
+pub struct FourStepFft {
     n1: usize,
     n2: usize,
     col: Small,
@@ -167,9 +217,9 @@ pub struct SymbolFft {
     step: Vec<Complex32>,
 }
 
-impl SymbolFft {
+impl FourStepFft {
     /// `n`: a power of two, 1024 at least.
-    pub fn new(n: usize) -> SymbolFft {
+    pub fn new(n: usize) -> FourStepFft {
         assert!(n.is_power_of_two() && n >= 1024);
         let n1 = 1 << (n.ilog2() / 2);
         let n2 = n / n1;
@@ -183,7 +233,7 @@ impl SymbolFft {
                 seed.push(Cv { re, im });
             }
         }
-        SymbolFft { n1, n2, col: Small::new(n1), row: Small::new(n2), seed, step: (0..n1).map(|r| w(r, W)).collect() }
+        FourStepFft { n1, n2, col: Small::new(n1), row: Small::new(n2), seed, step: (0..n1).map(|r| w(r, W)).collect() }
     }
 
     /// Transform size.
@@ -301,13 +351,14 @@ mod tests {
             let x: Vec<Complex32> = (0..n).map(|_| Complex32::new(rnd(), rnd())).collect();
             let mut want = x.clone();
             rustfft::FftPlanner::new().plan_fft_forward(n).process(&mut want);
-            let fft = SymbolFft::new(n);
+            let (four, used) = (FourStepFft::new(n), SymbolFft::new(n));
             for (first, count) in [(0, n), (n / 2 + 87, n * 5 / 6 + 1), (n - 3, 11), (1, n)] {
-                let got = fft.bins(&x, first, count);
-                assert_eq!(got.len(), count);
-                for (i, g) in got.iter().enumerate() {
-                    let w = want[(first + i) % n] / (n as f32).sqrt();
-                    assert!((g - w).norm() < 3e-6, "n {n} first {first} bin {i}: {g} {w}");
+                for got in [four.bins(&x, first, count), used.bins(&x, first, count)] {
+                    assert_eq!(got.len(), count);
+                    for (i, g) in got.iter().enumerate() {
+                        let w = want[(first + i) % n] / (n as f32).sqrt();
+                        assert!((g - w).norm() < 3e-6, "n {n} first {first} bin {i}: {g} {w}");
+                    }
                 }
             }
         }
