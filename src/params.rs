@@ -46,7 +46,8 @@ pub enum Effort {
     Low,
     /// 30 LDPC iterations
     Medium,
-    /// 50 LDPC iterations, failed blocks decoded again with the updated carrier noise
+    /// 50 LDPC iterations, failed blocks decoded again with the updated carrier noise and by the
+    /// 16 bit LDPC decoder
     #[default]
     High,
 }
@@ -71,7 +72,7 @@ impl Effort {
         }
     }
 
-    /// Decode blocks that failed again once the frame has updated the carrier noise.
+    /// Decode blocks that failed again (see [`FecConfig::retry`](crate::FecConfig::retry)).
     pub fn retry(self) -> bool {
         self == Effort::High
     }

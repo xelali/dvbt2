@@ -22,6 +22,8 @@ The following file benchmarks include startup time for a 20 s recording at 10 MS
 
 The RK3572 kept up with playback down to about 22.5 dB MER in this mode. Weaker signals required more LDPC iterations. Live input on this board has yet to be tested.
 
+With the default high effort setting, the decoder retries failed blocks with 16-bit LDPC after the 8-bit pass. It skips this step for large frames where every block failed. In a simulated two-path channel at 20 Hz Doppler, retries reduced failures from 1,219 to 888 out of 6,039 blocks. CPU time increased by about 50% in that test and can double near threshold.
+
 ### Original benchmark
 
 The following results and the linked comparison predate these changes. The original decoder was evaluated on an Intel Core Ultra 7 270K Plus (24 cores) against two open-source DVB-T2 receivers across a 20 s clean 8 MHz 256-QAM recording (23.5–25.9 dB MER), 37 off-air recordings, and the 80 official DVB-T2 V&V reference streams:

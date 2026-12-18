@@ -37,7 +37,7 @@ pub struct FecStats {
     pub bch_corrected_bits: u64,
     /// Blocks lost (BCH failed): their packets carry the transport error indicator.
     pub bch_failed: u64,
-    /// Failed blocks decoded again with updated carrier noise, and how many of them succeeded.
+    /// Failed blocks decoded again (see [`FecConfig::retry`]).
     pub retried: u64,
     /// Retried blocks that decoded.
     pub retried_ok: u64,
@@ -57,7 +57,8 @@ pub struct FecConfig {
     pub plp: Option<u32>,
     /// LDPC iteration limit.
     pub max_iterations: usize,
-    /// Decode failed blocks again once the frame has updated the carrier noise.
+    /// Decode failed blocks again: with the carrier noise the frame has updated, then with the
+    /// slower 16 bit LDPC decoder.
     pub retry: bool,
     /// Weight the LLRs with the noise measured on every carrier (narrowband interference).
     pub carrier_weighting: bool,
@@ -367,25 +368,49 @@ impl PlpDecoder {
         } else {
             decode(&all, &weights_now)
         };
+        let changed = update_carrier_noise(&mut self.carrier_noise, &results, noise);
+        // Blocks that failed with the carrier noise known from earlier frames are decoded again
+        // with this frame's measurement: spurs are learnt within the first frame, and a frame
+        // is not lost when they move (retuning, gain steps).
+        let mut failed: Vec<usize> = (0..results.len()).filter(|&i| !results[i].ok).collect();
+        let mut retried = Vec::new();
+        if self.config.retry && weighting && changed && !failed.is_empty() && failed.len() < results.len() {
+            let cn = self.carrier_noise.clone();
+            let retry = decode(&failed, &cn);
+            for (&i, r) in failed.iter().zip(retry) {
+                results[i] = r;
+            }
+            retried = failed.clone();
+        }
+        // The 8 bit decoder now and then gets stuck on a block that the 16 bit one decodes, even
+        // far above threshold, and needs 0.1 dB more: what it still fails on is decoded by the latter,
+        // unless a whole frame (of more than a few blocks) is lost.
+        if self.config.retry && !reference {
+            failed.retain(|&i| !results[i].ok && !results[i].bb.is_empty());
+            if !failed.is_empty() && (results.iter().any(|r| r.ok) || results.len() <= PROBE_BLOCKS) {
+                let weights = weighting.then_some(&self.carrier_noise[..]);
+                let retry: Vec<BlockResult> = failed
+                    .par_iter()
+                    .map(|&i| {
+                        crate::urgent::run_all();
+                        decode_block(&chain, &deint.block(&rx, rx.blocks[i]), noise, weights, max_iter, 1.0, false)
+                    })
+                    .collect();
+                for (&i, r) in failed.iter().zip(retry) {
+                    results[i] = r;
+                }
+                if retried.is_empty() {
+                    retried = failed;
+                }
+            }
+        }
         if results.iter().any(|r| r.ok) {
             self.hopeless_frames = 0;
         } else {
             self.hopeless_frames += 1;
         }
-        let changed = update_carrier_noise(&mut self.carrier_noise, &results, noise);
-        // Blocks that failed with the carrier noise known from earlier frames are decoded again
-        // with this frame's measurement: spurs are learnt within the first frame, and a frame
-        // is not lost when they move (retuning, gain steps).
-        let failed: Vec<usize> = (0..results.len()).filter(|&i| !results[i].ok).collect();
-        if self.config.retry && weighting && changed && !failed.is_empty() && failed.len() < results.len() {
-            let cn = self.carrier_noise.clone();
-            let retry = decode(&failed, &cn);
-            for (&i, r) in failed.iter().zip(retry) {
-                self.stats.retried += 1;
-                self.stats.retried_ok += r.ok as u64;
-                results[i] = r;
-            }
-        }
+        self.stats.retried += retried.len() as u64;
+        self.stats.retried_ok += retried.iter().filter(|&&i| results[i].ok).count() as u64;
         for r in results {
             self.stats.fec_blocks += 1;
             match r.iterations {
@@ -525,7 +550,8 @@ fn carrier_errors(chain: &Chain, blk: &FecBlockCells, bit: impl Fn(usize) -> u8)
     errors
 }
 
-/// Decodes a FEC block with floating point LLRs (experiments and diagnostics).
+/// Decodes a FEC block with floating point LLRs and the 16 bit decoder (blocks the fast path
+/// failed on, experiments and diagnostics).
 fn decode_block(
     chain: &Chain,
     blk: &FecBlockCells,
