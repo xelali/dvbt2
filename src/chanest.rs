@@ -130,10 +130,27 @@ impl FreqInterpolator {
             }
             acc.clear();
             acc.resize(2 * n_out, 0.0);
-            for (m, &w) in self.weights[j].iter().enumerate() {
-                // output i takes ext[pad + i + 1 - half + m]
-                let from = 2 * (pad + 1 + m - self.half);
-                for (a, &x) in acc.iter_mut().zip(&xf[from..from + 2 * n_out]) {
+            // output i takes ext[pad + i + 1 - half + m] with tap m. A few outputs at a time,
+            // tap by tap: their sums stay in registers over the taps (the sums of every output
+            // in the order of the taps, as tap by tap over all outputs)
+            const BLOCK: usize = 16;
+            let wj = &self.weights[j];
+            let first = 2 * (pad + 1 - self.half);
+            let (blocks, tail) = acc.as_chunks_mut::<BLOCK>();
+            for (b, ab) in blocks.iter_mut().enumerate() {
+                let mut s = [0.0f32; BLOCK];
+                for (m, &w) in wj.iter().enumerate() {
+                    let x: &[f32; BLOCK] = xf[first + 2 * m + b * BLOCK..][..BLOCK].try_into().unwrap();
+                    for (a, &x) in s.iter_mut().zip(x) {
+                        *a += w * x;
+                    }
+                }
+                *ab = s;
+            }
+            let done = blocks.len() * BLOCK;
+            for (m, &w) in wj.iter().enumerate() {
+                let from = first + 2 * m + done;
+                for (a, &x) in tail.iter_mut().zip(&xf[from..]) {
                     *a += w * x;
                 }
             }

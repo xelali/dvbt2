@@ -17,6 +17,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod steady;
+
 use crate::cell::Cell;
 use crate::chanest::{mean_delay, FreqInterpolator};
 use crate::dsp::{DcBlocker, Nco, Resampler};
@@ -124,6 +126,8 @@ pub(crate) struct FrameConfig {
     interp_half: usize,
     /// Pilot positions shared by consecutive symbol kinds.
     common: HashMap<(SymKind, SymKind), Vec<u32>>,
+    /// Tables for frames without disturbances.
+    steady: Option<steady::Plan>,
     /// Origin of the cells of a frame, for the first P2 data cell it was made for.
     origin: std::sync::Mutex<Option<CellOrigin>>,
 }
@@ -170,7 +174,8 @@ impl FrameConfig {
                 common.insert((a, b), c);
             }
         }
-        FrameConfig {
+        let mut config = FrameConfig {
+            steady: None,
             origin: std::sync::Mutex::new(None),
             deint_data: FreqDeinterleaver::new(params.fft, params.c_data),
             deint_fc: if params.fc { Some(FreqDeinterleaver::new(params.fft, params.n_fc)) } else { None },
@@ -180,7 +185,9 @@ impl FrameConfig {
             common,
             p2,
             params,
-        }
+        };
+        config.steady = steady::Plan::new(&config);
+        config
     }
 
     /// Carrier of every data cell of symbol `l`.
@@ -1458,24 +1465,31 @@ impl EqJob {
             *symbol_noise = None;
         }
         let n_p2 = config.params.n_p2;
-        let ((mut cells, mut csi), mut origin) = (p2_cells, Vec::new());
-        // (the origin of the P2 cells is in place already)
-        origin.extend_from_slice(&frame.origin[..cells.len()]);
-        let (mut snr, _, quartile) =
-            equalise_frame(&config, &ys, delay, &mut cells, &mut csi, &mut origin, *symbol_noise, p2_data, &erased, time_smoothing);
-        debug_assert!(origin == *frame.origin);
-        if erased.iter().any(|&e| e) {
-            // the cells of erased symbols carry nothing
-            for (c, o) in csi.iter_mut().zip(&origin) {
-                if erased[(o >> 16) as usize] {
-                    *c = 0.0;
+        let steady = match &config.steady {
+            Some(plan) if time_smoothing && erased.iter().all(|e| !e) => plan.equalise(&config, &ys, delay, *symbol_noise, p2_data.clone()),
+            _ => None,
+        };
+        let (cells, snr, quartile) = steady.unwrap_or_else(|| {
+            let ((mut cells, mut csi), mut origin) = (p2_cells, Vec::new());
+            // (the origin of the P2 cells is in place already)
+            origin.extend_from_slice(&frame.origin[..cells.len()]);
+            let (mut snr, _, quartile) =
+                equalise_frame(&config, &ys, delay, &mut cells, &mut csi, &mut origin, *symbol_noise, p2_data, &erased, time_smoothing);
+            debug_assert!(origin == *frame.origin);
+            if erased.iter().any(|&e| e) {
+                // the cells of erased symbols carry nothing
+                for (c, o) in csi.iter_mut().zip(&origin) {
+                    if erased[(o >> 16) as usize] {
+                        *c = 0.0;
+                    }
+                }
+                for l in (n_p2..erased.len()).filter(|&l| erased[l]) {
+                    snr[l - n_p2] = (0.0, 0.0);
                 }
             }
-            for l in (n_p2..erased.len()).filter(|&l| erased[l]) {
-                snr[l - n_p2] = (0.0, 0.0);
-            }
-        }
-        frame.cells = cells.iter().zip(&csi).map(|(&c, &w)| Cell::new(c, w)).collect();
+            (cells.iter().zip(&csi).map(|(&c, &w)| Cell::new(c, w)).collect(), snr, quartile)
+        });
+        frame.cells = cells;
         // typical relative pilot noise of the symbols: follows genuine changes within a few
         // frames, a single frame hit by lost samples moves it little
         *symbol_noise = Some(symbol_noise.map_or(quartile, |t| 0.7 * t + 0.3 * quartile.min(4.0 * t)));
@@ -1615,7 +1629,8 @@ fn equalise_frame(
         // frequency interpolation fitted to the delay spread of the channel
         // (measured on the first pass, with all pilots)
         if first {
-            fitted = fit_interpolator(config, &grid, nsr);
+            let rows: Vec<&[Complex32]> = grid[n_p2..].iter().step_by(4).map(|r| &r[..]).collect();
+            fitted = fit_interpolator(config, &rows, nsr);
         }
         let (interp, delay) = match &fitted {
             Some((i, d)) => (i, *d),
@@ -2113,15 +2128,14 @@ fn reequalise_p2(
     }
 }
 
-/// Frequency interpolator matched to the delay spread measured on the pilot grid of the
-/// frame (every fourth data symbol), and the delay centre. None when the profile is unclear.
-fn fit_interpolator(config: &FrameConfig, grid: &[Vec<Complex32>], nsr: f32) -> Option<(FreqInterpolator, f32)> {
+/// Frequency interpolator matched to the delay spread measured on `rows` of the pilot grid of the
+/// frame, and the delay centre. None when the profile is unclear.
+fn fit_interpolator(config: &FrameConfig, rows: &[&[Complex32]], nsr: f32) -> Option<(FreqInterpolator, f32)> {
     let params = &config.params;
     let (dx, _) = params.pp.dx_dy();
     let range = params.fft_size as f32 / dx as f32;
-    let rows: Vec<&[Complex32]> = grid[params.n_p2..].iter().step_by(4).map(|r| &r[..]).collect();
-    let bins = (grid[0].len() * 2).next_power_of_two();
-    let pdp = crate::chanest::delay_profile(&rows, bins);
+    let bins = (rows[0].len() * 2).next_power_of_two();
+    let pdp = crate::chanest::delay_profile(rows, bins);
     let (centre, width) = crate::chanest::delay_span(&pdp, range)?;
     // margin for timing drift and taps below the detection threshold
     let margin = (0.01 * range).max(32.0);
