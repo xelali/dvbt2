@@ -10,7 +10,6 @@
 
 use num_complex::Complex32;
 use rayon::prelude::*;
-use rustfft::{Fft, FftPlanner};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::io;
@@ -21,6 +20,7 @@ use std::sync::Arc;
 use crate::chanest::{mean_delay, FreqInterpolator};
 use crate::dsp::{DcBlocker, Nco, Resampler};
 use crate::error::{panic_message, Error};
+use crate::fft::SymbolFft;
 use crate::freq_deint::FreqDeinterleaver;
 use crate::io::SampleSource;
 use crate::l1::{L1Decoder, L1Post, L1Pre};
@@ -251,8 +251,7 @@ pub struct Demodulator {
     base: u64,
     eof: bool,
     p1: P1Detector,
-    planner: FftPlanner<f32>,
-    ffts: HashMap<usize, Arc<dyn Fft<f32>>>,
+    ffts: HashMap<usize, Arc<SymbolFft>>,
     p2_configs: HashMap<(FftMode, GuardInterval, bool), Arc<P2Config>>,
     lock: Option<Lock>,
     /// Frequency offset removed by the NCO, cycles per T2 sample.
@@ -372,7 +371,6 @@ impl Demodulator {
             base: 0,
             eof: false,
             p1: P1Detector::new(),
-            planner: FftPlanner::new(),
             ffts: HashMap::new(),
             p2_configs: HashMap::new(),
             lock: None,
@@ -415,9 +413,8 @@ impl Demodulator {
         0.427 * fs_t2 / fs_in
     }
 
-    fn fft(&mut self, n: usize) -> Arc<dyn Fft<f32>> {
-        let planner = &mut self.planner;
-        self.ffts.entry(n).or_insert_with(|| planner.plan_fft_forward(n)).clone()
+    fn fft(&mut self, n: usize) -> Arc<SymbolFft> {
+        self.ffts.entry(n).or_insert_with(|| Arc::new(SymbolFft::new(n))).clone()
     }
 
     // ---- front end and sample buffer -------------------------------------------------------
@@ -752,7 +749,7 @@ impl Demodulator {
     }
 
     /// FFT of `n` samples starting at absolute index `start`; returns the `k_total` active carriers.
-    fn demod_symbol(&self, fft: &Arc<dyn Fft<f32>>, start: u64, n: usize, k_total: usize) -> Vec<Complex32> {
+    fn demod_symbol(&self, fft: &SymbolFft, start: u64, n: usize, k_total: usize) -> Vec<Complex32> {
         symbol_spectrum(fft, self.slice(start, n), k_total)
     }
 
@@ -1388,13 +1385,9 @@ const MIN_COHERENCE: f32 = 0.6;
 const MAX_DESTROYED: usize = 3;
 
 /// Active carriers of the OFDM symbol `x` (FFT size samples), unitary scaling.
-fn symbol_spectrum(fft: &Arc<dyn Fft<f32>>, x: &[Complex32], k_total: usize) -> Vec<Complex32> {
+fn symbol_spectrum(fft: &SymbolFft, x: &[Complex32], k_total: usize) -> Vec<Complex32> {
     let n = x.len();
-    let mut a = x.to_vec();
-    fft.process(&mut a);
-    let first = (n - k_total) / 2 + 1;
-    let scale = 1.0 / (n as f32).sqrt();
-    (0..k_total).map(|k| a[(k + first + n / 2) % n] * scale).collect()
+    fft.bins(x, (n - k_total) / 2 + 1 + n / 2, k_total)
 }
 
 /// A demodulated frame for the equaliser stage.

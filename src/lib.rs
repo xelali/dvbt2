@@ -58,6 +58,7 @@ mod push;
 mod chanest;
 mod freq_deint;
 mod pilots;
+mod prefetch;
 mod simd;
 mod tables;
 
@@ -66,6 +67,8 @@ mod tables;
 pub mod demap;
 #[doc(hidden)]
 pub mod dsp;
+#[doc(hidden)]
+pub mod fft;
 #[doc(hidden)]
 pub mod ldpc;
 #[doc(hidden)]
