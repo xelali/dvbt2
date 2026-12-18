@@ -498,6 +498,8 @@ impl Demodulator {
             *x *= rot;
             rot *= step;
         }
+        // the samples to come continue with the phase the buffered ones end with
+        self.nco.advance(w * (self.buf.len() - s) as f64);
         self.update_stats_offsets();
     }
 

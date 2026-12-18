@@ -169,6 +169,11 @@ impl Nco {
         Nco { phase: 0.0, freq: 0.0 }
     }
 
+    /// Turns the phase of the samples to come by `angle` (rad).
+    pub fn advance(&mut self, angle: f64) {
+        self.phase = (self.phase + angle).rem_euclid(2.0 * PI);
+    }
+
     pub fn mix(&mut self, x: &mut [Complex32]) {
         if self.freq == 0.0 {
             return;
