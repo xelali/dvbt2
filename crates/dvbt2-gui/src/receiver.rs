@@ -381,10 +381,10 @@ fn carrier_views(frame: &FrameCells, carrier_noise: &[f32]) -> (Vec<f32>, Vec<f3
     }
     let mut sum = vec![0.0f64; k];
     let mut cnt = vec![0u32; k];
-    for (&c, &o) in frame.csi.iter().zip(&frame.origin) {
+    for (c, &o) in frame.cells.iter().zip(frame.origin.iter()) {
         let kk = (o & 0xffff) as usize;
         if kk < k {
-            sum[kk] += c as f64;
+            sum[kk] += c.csi() as f64;
             cnt[kk] += 1;
         }
     }

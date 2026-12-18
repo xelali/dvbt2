@@ -44,6 +44,11 @@ impl FreqDeinterleaver {
         }
     }
 
+    /// Data carrier (index among them) of every cell of symbol `l`.
+    pub(crate) fn positions(&self, l: usize) -> &[u32] {
+        &self.perm[l % 2]
+    }
+
     /// De-interleave the data cells of symbol `l` (`cells` in carrier order) into `out`.
     pub fn apply<T: Copy>(&self, l: usize, cells: &[T], out: &mut [T]) {
         let p = &self.perm[l % 2];

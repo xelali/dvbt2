@@ -284,7 +284,7 @@ impl PlpDecoder {
     fn decode_frame(&mut self, frame: &FrameCells, out: &mut Vec<u8>) {
         let Some(chain) = self.setup(frame) else { return };
         let Some(deint) = self.deint.as_mut() else { return };
-        let Some(blocks) = deint.frame(&frame.post, &frame.cells, &frame.csi, &frame.origin) else { return };
+        let Some(blocks) = deint.frame(&frame.post, &frame.cells, &frame.origin) else { return };
         self.stats.frames += 1;
         if self.config.monitor_points > 0 {
             let total: usize = blocks.iter().map(|b| b.cells.len()).sum();

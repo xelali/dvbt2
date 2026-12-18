@@ -2,9 +2,15 @@
 //! cell deinterleaving and removal of the cyclic Q delay (EN 302 755, 6.4-6.5, 8.2).
 
 use num_complex::Complex32;
+use std::borrow::Cow;
 
+use crate::cell::Cell;
 use crate::l1::{L1Post, PlpConfig};
 use crate::params::{CodeRate, Constellation, FecType};
+use crate::prefetch;
+
+/// Time interleaver rows announced ahead.
+const ROWS_AHEAD: usize = 8;
 
 /// Static coding parameters of a data PLP.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,16 +79,26 @@ pub struct PlpDeinterleaver {
     /// of every received cell: deinterleaved[inv[r][a]] = received[a]
     inv: Vec<Vec<u32>>,
     /// Cells of the interleaving frame so far (P_I > 1), and the next expected part.
-    acc: PlpCells,
+    acc: PlpCells<'static>,
     acc_part: usize,
 }
 
-/// Cells of a PLP with their channel state and origin (empty if unknown).
+/// Cells of a PLP in an interleaving frame, as received, with their channel state and origin
+/// (empty if unknown).
 #[derive(Default)]
-struct PlpCells {
-    cells: Vec<Complex32>,
-    csi: Vec<f32>,
-    origin: Vec<u32>,
+pub(crate) struct PlpCells<'a> {
+    pub cells: Cow<'a, [Cell]>,
+    pub origin: Cow<'a, [u32]>,
+    pub blocks: Vec<BlockPos>,
+}
+
+/// Where the cells of a FEC block are.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockPos {
+    /// First cell and columns of the TI block, index of the FEC block in it.
+    ti_start: usize,
+    cols: usize,
+    r: usize,
 }
 
 impl PlpDeinterleaver {
@@ -107,7 +123,14 @@ impl PlpDeinterleaver {
     /// Takes the cells of this PLP from the data cells of a T2 frame and returns the FEC blocks
     /// of the interleaving frame completed by it (`None`: the PLP is not in this frame, or the
     /// interleaving frame continues in the next ones).
-    pub fn frame(&mut self, post: &L1Post, cells: &[Complex32], csi: &[f32], origin: &[u32]) -> Option<Vec<FecBlockCells>> {
+    pub fn frame(&mut self, post: &L1Post, cells: &[Cell], origin: &[u32]) -> Option<Vec<FecBlockCells>> {
+        use rayon::prelude::*;
+        let c = self.collect(post, cells, origin)?;
+        Some(c.blocks.par_iter().map(|&b| self.block(&c, b)).collect())
+    }
+
+    /// As `frame`: the cells of the interleaving frame as received, and where its FEC blocks are.
+    pub(crate) fn collect<'a>(&mut self, post: &L1Post, cells: &'a [Cell], origin: &'a [u32]) -> Option<PlpCells<'a>> {
         let dynp = post.dynamic.plps.iter().find(|d| d.id == self.coding.id)?;
         let fi = post.dynamic.frame_idx;
         if fi < self.coding.first_frame_idx || !(fi - self.coding.first_frame_idx).is_multiple_of(self.coding.frame_interval) {
@@ -132,11 +155,16 @@ impl PlpDeinterleaver {
         } else {
             (1, per_frame, 0)
         };
-        let ranges = (0..n_ss).map(|j| start + j * step..start + j * step + len);
         if start + (n_ss - 1) * step + len > cells.len() {
             return None;
         }
         let part = ((fi - self.coding.first_frame_idx) / self.coding.frame_interval) as usize % p_i;
+        let blocks = self.positions(n_blocks);
+        if p_i == 1 && n_ss == 1 {
+            let r = start..start + len;
+            let origin = if origin.is_empty() { &[] } else { &origin[r.clone()] };
+            return Some(PlpCells { cells: cells[r].into(), origin: origin.into(), blocks });
+        }
         if part == 0 {
             self.acc = PlpCells::default();
             self.acc_part = 0;
@@ -145,97 +173,102 @@ impl PlpDeinterleaver {
             // the start of this interleaving frame was missed
             return None;
         }
-        for r in ranges {
-            self.acc.cells.extend_from_slice(&cells[r.clone()]);
-            self.acc.csi.extend_from_slice(&csi[r.clone()]);
+        for r in (0..n_ss).map(|j| start + j * step..start + j * step + len) {
+            self.acc.cells.to_mut().extend_from_slice(&cells[r.clone()]);
             if !origin.is_empty() {
-                self.acc.origin.extend_from_slice(&origin[r]);
+                self.acc.origin.to_mut().extend_from_slice(&origin[r]);
             }
         }
         self.acc_part += 1;
         if self.acc_part < p_i {
             return None;
         }
-        let acc = std::mem::take(&mut self.acc);
         self.acc_part = 0;
-        Some(self.deinterleave(&acc.cells, &acc.csi, &acc.origin, n_blocks))
+        Some(PlpCells { blocks, ..std::mem::take(&mut self.acc) })
     }
 
-    /// Time and cell deinterleaving of the cells of an interleaving frame.
-    fn deinterleave(&self, cells: &[Complex32], csi: &[f32], origin: &[u32], n_blocks: usize) -> Vec<FecBlockCells> {
-        use rayon::prelude::*;
-        let nc = self.coding.cells;
+    /// The FEC blocks of an interleaving frame.
+    fn positions(&self, n_blocks: usize) -> Vec<BlockPos> {
         let n_ti = self.coding.n_ti;
-        // (first cell of the TI block, columns, index of the FEC block in the TI block)
-        let mut jobs = Vec::with_capacity(n_blocks);
-        let mut pos = 0;
+        let mut blocks = Vec::with_capacity(n_blocks);
+        let mut ti_start = 0;
         for ti in 0..n_ti {
             // FEC blocks of this TI block: the last NUM_BLOCKS mod N_TI blocks get one more
             let mut nf = n_blocks / n_ti;
             if ti >= n_ti - n_blocks % n_ti {
                 nf += 1;
             }
-            for r in 0..nf {
-                jobs.push((pos, 5 * nf, r));
-            }
-            pos += nc * nf;
+            blocks.extend((0..nf).map(|r| BlockPos { ti_start, cols: 5 * nf, r }));
+            ti_start += self.coding.cells * nf;
         }
-        jobs.par_iter().map(|&(pos, cols, r)| self.block(cells, csi, origin, pos, cols, r)).collect()
+        blocks
     }
 
-    /// FEC block `r` of the TI block at `pos` (time interleaver of `cols` columns): time and
-    /// cell deinterleaving, Q delay. The received cells are read in their order in the frame
-    /// (row by row of the time interleaver: a stride the prefetcher follows) and placed with the
-    /// inverse cell permutation into the block, which stays in the cache.
-    fn block(&self, cells: &[Complex32], csi: &[f32], origin: &[u32], pos: usize, cols: usize, r: usize) -> FecBlockCells {
+    /// Calls `put(q, i)` for every cell of a FEC block: received cell `i` of the interleaving
+    /// frame carries cell `q` (its imaginary part that of cell q - 1 when the constellation is
+    /// rotated). In the order of the cells in the frame (row by row of the time interleaver: a
+    /// constant stride, announced ahead), with the inverse cell permutation.
+    #[inline(always)]
+    pub(crate) fn for_cells(&self, rx: &[Cell], b: BlockPos, mut put: impl FnMut(usize, usize)) {
         let nc = self.coding.cells;
         // without time interleaving every FEC block is interleaved as the first of a TI block
-        let inv = if self.coding.ti_bypass { &self.inv[0] } else { &self.inv[r.min(self.inv.len() - 1)] };
+        let inv = if self.coding.ti_bypass { &self.inv[0] } else { &self.inv[b.r.min(self.inv.len() - 1)] };
+        let inv = &inv[..nc];
+        if self.coding.ti_bypass {
+            for (a, &q) in inv.iter().enumerate() {
+                put(q as usize, b.ti_start + b.r * nc + a);
+            }
+            return;
+        }
+        // cell r nc + a of the TI block (written column-wise into `rows` rows, read row-wise)
+        // was sent at (a mod rows) cols + a / rows + 5 r; the block's 5 columns of each row
+        // are adjacent
+        let rows = nc / 5;
+        let (c0, rest) = inv.split_at(rows);
+        let (c1, rest) = rest.split_at(rows);
+        let (c2, rest) = rest.split_at(rows);
+        let (c3, c4) = rest.split_at(rows);
+        let first = b.ti_start + 5 * b.r;
+        for row in 0..rows {
+            let i = first + row * b.cols;
+            // (every row is another cache line, one or two on the way to the next)
+            prefetch::read(rx, i + ROWS_AHEAD * b.cols);
+            put(c0[row] as usize, i);
+            put(c1[row] as usize, i + 1);
+            put(c2[row] as usize, i + 2);
+            put(c3[row] as usize, i + 3);
+            put(c4[row] as usize, i + 4);
+        }
+    }
+
+    /// A FEC block: time and cell deinterleaving, Q delay.
+    pub(crate) fn block(&self, rx: &PlpCells, b: BlockPos) -> FecBlockCells {
+        let nc = self.coding.cells;
         let mut c = vec![Complex32::new(0.0, 0.0); nc];
         let mut cre = vec![0.0f32; nc];
         let mut cim = vec![0.0f32; nc];
+        let (cells, origin) = (&rx.cells[..], &rx.origin[..]);
         let with_origin = !origin.is_empty();
         let mut org: Vec<[u32; 2]> = if with_origin { vec![[0, 0]; nc] } else { Vec::new() };
         let rotation = self.coding.rotation;
-        // received cell `a` of the block, at `i` in the frame
-        let mut put = |a: usize, i: usize| {
-            let q = inv[a] as usize;
-            let (x, w) = (cells[i], csi[i]);
-            if rotation {
-                // the imaginary part of cell q was sent in cell q+1 (cyclic within the block)
-                let qm = if q == 0 { nc - 1 } else { q - 1 };
-                c[q].re = x.re;
-                c[qm].im = x.im;
-                cre[q] = w;
-                cim[qm] = w;
-                if with_origin {
-                    org[q][0] = origin[i];
-                    org[qm][1] = origin[i];
-                }
-            } else {
-                c[q] = x;
-                cre[q] = w;
-                cim[q] = w;
-                if with_origin {
-                    org[q] = [origin[i], origin[i]];
-                }
+        self.for_cells(cells, b, |q, i| {
+            prefetch::read(origin, i + ROWS_AHEAD * b.cols);
+            let (x, w) = (cells[i].value(), cells[i].csi());
+            // the imaginary part of cell q was sent in cell q+1 (cyclic within the block)
+            let qm = match (rotation, q) {
+                (false, _) => q,
+                (true, 0) => nc - 1,
+                (true, _) => q - 1,
+            };
+            c[q].re = x.re;
+            c[qm].im = x.im;
+            cre[q] = w;
+            cim[qm] = w;
+            if with_origin {
+                org[q][0] = origin[i];
+                org[qm][1] = origin[i];
             }
-        };
-        if self.coding.ti_bypass {
-            for a in 0..nc {
-                put(a, pos + r * nc + a);
-            }
-        } else {
-            // cell r nc + a of the TI block (written column-wise into `rows` rows, read row-wise)
-            // was sent at (a mod rows) cols + a / rows + 5 r; the block's 5 columns of each row
-            // are adjacent
-            let rows = nc / 5;
-            for row in 0..rows {
-                for col in 0..5 {
-                    put(col * rows + row, pos + 5 * r + row * cols + col);
-                }
-            }
-        }
+        });
         FecBlockCells { cells: c, csi_re: cre, csi_im: cim, origin: org }
     }
 }

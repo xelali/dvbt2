@@ -6,6 +6,7 @@
 use num_complex::Complex32;
 use std::sync::Arc;
 
+use crate::cell::Cell;
 use crate::bbframe::{crc8, TsAssembler};
 use crate::demod::{frame_params, DemodConfig, Demodulator, FrameCells, FrameConfig};
 use crate::fec::{FecConfig, PlpDecoder};
@@ -189,11 +190,10 @@ fn random_frame(rng: &mut Rng, frame_no: u64, n: usize, params: &Arc<FrameParams
         params: params.clone(),
         pre: Arc::new(L1Pre::default()),
         post: Arc::new(post),
-        cells: (0..n).map(|_| rng.cell()).collect(),
-        csi: (0..n).map(|_| rng.below(100) as f32 / 50.0).collect(),
+        cells: (0..n).map(|_| Cell::new(rng.cell(), rng.below(100) as f32 / 50.0)).collect(),
         noise: 0.05,
         // origins, some out of the carrier range
-        origin: (0..n as u32).map(|i| (i / k) << 16 | (i % (k + 7))).collect(),
+        origin: Arc::new((0..n as u32).map(|i| (i / k) << 16 | (i % (k + 7))).collect()),
         stats: Default::default(),
     }
 }

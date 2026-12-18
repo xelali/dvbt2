@@ -17,6 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::cell::Cell;
 use crate::chanest::{mean_delay, FreqInterpolator};
 use crate::dsp::{DcBlocker, Nco, Resampler};
 use crate::error::{panic_message, Error};
@@ -41,14 +42,12 @@ pub struct FrameCells {
     pub pre: Arc<L1Pre>,
     /// L1-post signalling of the frame (the dynamic part as received, repeated or predicted).
     pub post: Arc<L1Post>,
-    /// Equalised data cells.
-    pub cells: Vec<Complex32>,
-    /// |H|^2 of each cell (channel state information).
-    pub csi: Vec<f32>,
+    /// Equalised data cells with their channel state information.
+    pub cells: Vec<Cell>,
     /// Pilot based estimate of the noise variance of the unfaded channel.
     pub noise: f32,
     /// Symbol (upper 16 bits) and carrier (lower 16 bits) of every cell.
-    pub origin: Vec<u32>,
+    pub origin: Arc<Vec<u32>>,
     /// Demodulator statistics after this frame.
     pub stats: DemodStats,
 }
@@ -125,6 +124,8 @@ pub(crate) struct FrameConfig {
     interp_half: usize,
     /// Pilot positions shared by consecutive symbol kinds.
     common: HashMap<(SymKind, SymKind), Vec<u32>>,
+    /// Origin of the cells of a frame, for the first P2 data cell it was made for.
+    origin: std::sync::Mutex<Option<CellOrigin>>,
 }
 
 impl FrameConfig {
@@ -170,6 +171,7 @@ impl FrameConfig {
             }
         }
         FrameConfig {
+            origin: std::sync::Mutex::new(None),
             deint_data: FreqDeinterleaver::new(params.fft, params.c_data),
             deint_fc: if params.fc { Some(FreqDeinterleaver::new(params.fft, params.n_fc)) } else { None },
             interp: FreqInterpolator::new(dx, 12, interp_bandwidth(&params, dx)),
@@ -179,6 +181,40 @@ impl FrameConfig {
             p2,
             params,
         }
+    }
+
+    /// Carrier of every data cell of symbol `l`.
+    fn cell_carriers(&self, l: usize) -> impl Iterator<Item = u32> {
+        let deint = match self.kind(l) {
+            SymKind::P2 => &self.p2.deint,
+            SymKind::Fc => self.deint_fc.as_ref().unwrap(),
+            SymKind::Data(_) => &self.deint_data,
+        };
+        let data = &self.map(l).data;
+        deint.positions(l).iter().map(|&i| data[i as usize])
+    }
+
+    /// Symbol and carrier of every cell of a frame: cells `p2_data` of the P2 symbols, then the
+    /// data symbols.
+    fn origin(&self, p2_data: &std::ops::Range<usize>) -> Arc<Vec<u32>> {
+        let mut cached = self.origin.lock().unwrap();
+        if let Some((r, o)) = &*cached
+            && r == p2_data
+        {
+            return o.clone();
+        }
+        let mut origin = Vec::new();
+        for l in 0..self.params.symbols() {
+            let cells = self.cell_carriers(l).map(|k| ((l as u32) << 16) | k);
+            if l < self.params.n_p2 {
+                origin.extend(cells.skip(p2_data.start).take(p2_data.len()));
+            } else {
+                origin.extend(cells);
+            }
+        }
+        let origin = Arc::new(origin);
+        *cached = Some((p2_data.clone(), origin.clone()));
+        origin
     }
 
     fn kind(&self, l: usize) -> SymKind {
@@ -807,15 +843,14 @@ impl Demodulator {
         let (pre_cells, post_cells) = (L1_PRE_CELLS / n_p2, pre.post_size as usize / n_p2);
 
         // the P2 cells after the L1 signalling carry data
-        let mut cells = Vec::with_capacity(params.frame_cells());
-        let mut csi = Vec::with_capacity(params.frame_cells());
-        let mut origin = Vec::with_capacity(params.frame_cells());
+        let p2_data = pre_cells + post_cells..c_p2;
+        let (mut cells, mut csi) = (Vec::new(), Vec::new());
         for l in 0..n_p2 {
-            let r = l * c_p2 + pre_cells + post_cells..(l + 1) * c_p2;
+            let r = l * c_p2 + p2_data.start..(l + 1) * c_p2;
             cells.extend_from_slice(&p2cells.cells[r.clone()]);
-            csi.extend_from_slice(&p2cells.csi[r.clone()]);
-            origin.extend_from_slice(&p2cells.origin[r]);
+            csi.extend_from_slice(&p2cells.csi[r]);
         }
+        let origin = config.origin(&p2_data);
 
         // data symbols
         let delay = p2cells.delay;
@@ -831,13 +866,14 @@ impl Demodulator {
 
         self.stats.frames += 1;
         self.frame_no += 1;
-        let frame = FrameCells { frame_no: self.frame_no, params, pre, post, cells, csi, noise, origin, stats: self.stats.clone() };
+        let frame = FrameCells { frame_no: self.frame_no, params, pre, post, cells: Vec::new(), noise, origin, stats: self.stats.clone() };
         *job = Some(EqJob {
             frame,
             config,
             ys,
             delay,
-            p2_data: pre_cells + post_cells..c_p2,
+            p2_cells: (cells, csi),
+            p2_data,
             erased,
             new_lock: std::mem::take(&mut self.new_lock),
             time_smoothing: self.config.time_smoothing,
@@ -1390,12 +1426,17 @@ fn symbol_spectrum(fft: &SymbolFft, x: &[Complex32], k_total: usize) -> Vec<Comp
     fft.bins(x, (n - k_total) / 2 + 1 + n / 2, k_total)
 }
 
+/// Range of the P2 data cells and the origin of all cells of a frame with it.
+type CellOrigin = (std::ops::Range<usize>, Arc<Vec<u32>>);
+
 /// A demodulated frame for the equaliser stage.
 struct EqJob {
     /// See `Demodulator::time_smoothing`.
     time_smoothing: bool,
-    /// The frame, its cells holding the P2 data cells so far.
+    /// The frame, without its cells.
     frame: FrameCells,
+    /// Data cells of the P2 symbols and their channel state, equalised with the P2 pilots.
+    p2_cells: (Vec<Complex32>, Vec<f32>),
     config: Arc<FrameConfig>,
     /// All symbols of the frame referred to the P2 symbol.
     ys: Vec<Vec<Complex32>>,
@@ -1412,16 +1453,20 @@ impl EqJob {
     /// noise of typical data symbols over frames. Returns the frame and the pilot signal and
     /// noise power of every data symbol.
     fn equalise(self, symbol_noise: &mut Option<f64>) -> (FrameCells, Vec<(f64, f64)>) {
-        let EqJob { mut frame, config, ys, delay, p2_data, erased, new_lock, time_smoothing } = self;
+        let EqJob { mut frame, p2_cells, config, ys, delay, p2_data, erased, new_lock, time_smoothing } = self;
         if new_lock {
             *symbol_noise = None;
         }
         let n_p2 = config.params.n_p2;
+        let ((mut cells, mut csi), mut origin) = (p2_cells, Vec::new());
+        // (the origin of the P2 cells is in place already)
+        origin.extend_from_slice(&frame.origin[..cells.len()]);
         let (mut snr, _, quartile) =
-            equalise_frame(&config, &ys, delay, &mut frame.cells, &mut frame.csi, &mut frame.origin, *symbol_noise, p2_data, &erased, time_smoothing);
+            equalise_frame(&config, &ys, delay, &mut cells, &mut csi, &mut origin, *symbol_noise, p2_data, &erased, time_smoothing);
+        debug_assert!(origin == *frame.origin);
         if erased.iter().any(|&e| e) {
             // the cells of erased symbols carry nothing
-            for (c, o) in frame.csi.iter_mut().zip(&frame.origin) {
+            for (c, o) in csi.iter_mut().zip(&origin) {
                 if erased[(o >> 16) as usize] {
                     *c = 0.0;
                 }
@@ -1430,6 +1475,7 @@ impl EqJob {
                 snr[l - n_p2] = (0.0, 0.0);
             }
         }
+        frame.cells = cells.iter().zip(&csi).map(|(&c, &w)| Cell::new(c, w)).collect();
         // typical relative pilot noise of the symbols: follows genuine changes within a few
         // frames, a single frame hit by lost samples moves it little
         *symbol_noise = Some(symbol_noise.map_or(quartile, |t| 0.7 * t + 0.3 * quartile.min(4.0 * t)));

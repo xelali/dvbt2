@@ -19,7 +19,7 @@ fn main() {
     let coding = PlpCoding::new(cfg).unwrap();
     let mut deint = PlpDeinterleaver::new(coding.clone(), cfg.num_blocks_max as usize);
     let t = Instant::now();
-    let blocks = deint.frame(&f.post, &f.cells, &f.csi, &f.origin).unwrap();
+    let blocks = deint.frame(&f.post, &f.cells, &f.origin).unwrap();
     println!("deinterleave: {:.1} ms for {} blocks", t.elapsed().as_secs_f64() * 1e3, blocks.len());
     let dm = Demapper::new(coding.constellation, coding.rotation);
     let t = Instant::now();

@@ -18,3 +18,17 @@ pub(crate) fn write<T>(slice: &[T], index: usize) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (slice, index);
 }
+
+/// Announces a read of `slice[index]` (nothing when out of range).
+#[inline(always)]
+pub(crate) fn read<T>(slice: &[T], index: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if index < slice.len() {
+        // SAFETY: as in `write`
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) slice.as_ptr().add(index), options(nostack, preserves_flags, readonly));
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (slice, index);
+}

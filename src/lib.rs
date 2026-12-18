@@ -54,6 +54,7 @@ pub mod l1;
 pub mod params;
 
 mod bch;
+mod cell;
 mod push;
 mod chanest;
 mod freq_deint;
@@ -83,6 +84,7 @@ pub mod testsignal;
 #[cfg(test)]
 mod robustness;
 
+pub use cell::Cell;
 pub use demod::{DemodConfig, DemodStats, Demodulator, FrameCells, Profile, StopHandle};
 pub use error::Error;
 pub use fec::{FecConfig, FecStats, PlpDecoder};

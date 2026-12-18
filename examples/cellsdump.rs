@@ -18,9 +18,9 @@ fn main() {
                 let c = &f.post.plps[0];
                 let coding = dvbt2::plp::PlpCoding::new(c).unwrap();
                 let mut d = dvbt2::plp::PlpDeinterleaver::new(coding, c.num_blocks_max as usize);
-                d.frame(&f.post, &f.cells, &f.csi, &[]).unwrap().into_iter().flat_map(|b| b.cells).collect()
+                d.frame(&f.post, &f.cells, &[]).unwrap().into_iter().flat_map(|b| b.cells).collect()
             } else {
-                f.cells.clone()
+                f.cells.iter().map(|c| c.value()).collect()
             };
             for c in &cells {
                 out.write_all(&c.re.to_le_bytes()).unwrap();

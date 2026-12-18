@@ -29,16 +29,16 @@ fn main() {
         }
         dec.frame(&f, &mut ts).unwrap();
         if f.frame_no == 1 {
-            write_f32(&format!("{out}/frame_cells.f32"), f.cells.iter().take(200_000).flat_map(|c| [c.re, c.im]));
+            write_f32(&format!("{out}/frame_cells.f32"), f.cells.iter().take(200_000).flat_map(|c| [c.value().re, c.value().im]));
         }
         if f.frame_no >= frames {
             let k = f.params.k_total;
             let mut sum = vec![0f64; k];
             let mut n = vec![0u32; k];
-            for (&c, &o) in f.csi.iter().zip(&f.origin) {
+            for (c, &o) in f.cells.iter().zip(f.origin.iter()) {
                 let kk = (o & 0xffff) as usize;
                 if kk < k {
-                    sum[kk] += c as f64;
+                    sum[kk] += c.csi() as f64;
                     n[kk] += 1;
                 }
             }
