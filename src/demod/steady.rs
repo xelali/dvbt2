@@ -178,6 +178,7 @@ impl Plan {
             .par_iter_mut()
             .enumerate()
             .map(|(l, out)| {
+                crate::urgent::run_all();
                 let i = l / step;
                 // (the last key is the last symbol, maybe closer)
                 let (a, b) = (i.min(keys.len() - 2), i.min(keys.len() - 2) + 1);

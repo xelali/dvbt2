@@ -2,6 +2,7 @@
 
 use num_complex::Complex32;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use crate::simd::{pairs, pairs_mut};
 
@@ -15,7 +16,7 @@ use crate::simd::{pairs, pairs_mut};
 /// the first frequency that must be rejected: few taps for an input sampled well above the T2 rate.
 pub struct Resampler {
     /// Taps (a multiple of 8) of every phase, every tap twice (real and imaginary part).
-    taps: Vec<f32>,
+    taps: Arc<Vec<f32>>,
     n_taps: usize,
     hist: Vec<Complex32>,
     /// Position of the next output sample, relative to hist[0] (in input samples).
@@ -68,7 +69,7 @@ impl Resampler {
             taps.extend(h.iter().flat_map(|v| [(v / sum) as f32; 2]));
         }
         // output m is the input interpolated at time m * step (input sample 0 sits at hist[n_taps/2 - 1])
-        Resampler { taps, n_taps, hist: vec![Complex32::new(0.0, 0.0); n_taps / 2 - 1], t: (n_taps / 2 - 1) as f64, step }
+        Resampler { taps: Arc::new(taps), n_taps, hist: vec![Complex32::new(0.0, 0.0); n_taps / 2 - 1], t: (n_taps / 2 - 1) as f64, step }
     }
 
     /// The input interpolated at times `t0 + m step` (input samples, into `hist`).
@@ -130,6 +131,12 @@ impl Resampler {
         if self.t + (n as f64 - 1.0) * self.step >= limit { n - 1 } else { n }
     }
 
+    /// Input samples still to come for `n` outputs.
+    pub(crate) fn input_for(&self, n: usize) -> usize {
+        let last = self.t + (n as f64 - 1.0) * self.step;
+        (last.floor() as usize + self.n_taps / 2 + 2).saturating_sub(self.hist.len())
+    }
+
     /// The outputs at `t0 + m step` in `hist`.
     fn fill(taps: &[f32], n_taps: usize, hist: &[Complex32], t0: f64, step: f64, out: &mut [Complex32]) {
         match n_taps {
@@ -158,6 +165,47 @@ impl Resampler {
         self.advance(n);
     }
 
+    /// What `nco.mix` and `process` do with `input`, as a job for another thread: the states
+    /// of both move on at once.
+    pub(crate) fn defer(&mut self, nco: &mut Nco, mut input: Vec<Complex32>) -> FrontEndJob {
+        // (the history the next outputs need: mixed here as well)
+        let keep = (2 * self.n_taps + 2 * self.step.ceil() as usize).min(input.len());
+        let start = nco.clone();
+        nco.advance(-2.0 * PI * nco.freq * (input.len() - keep) as f64);
+        let mut tail = input[input.len() - keep..].to_vec();
+        nco.mix(&mut tail);
+        let mixed = self.hist.len();
+        let (t, step, n_taps, taps) = (self.t, self.step, self.n_taps, self.taps.clone());
+        input.splice(0..0, self.hist.iter().copied());
+        self.hist.resize(input.len() - keep, Complex32::new(0.0, 0.0));
+        self.hist.extend_from_slice(&tail);
+        let outputs = self.ready();
+        self.advance(outputs);
+        FrontEndJob { input, mixed, nco: start, taps, n_taps, t, step, outputs }
+    }
+}
+
+/// Mixing and resampling of a run of samples (`Resampler::defer`).
+pub(crate) struct FrontEndJob {
+    /// Samples, the first `mixed` of them mixed already.
+    input: Vec<Complex32>,
+    mixed: usize,
+    nco: Nco,
+    taps: Arc<Vec<f32>>,
+    n_taps: usize,
+    t: f64,
+    step: f64,
+    /// Number of output samples.
+    pub(crate) outputs: usize,
+}
+
+impl FrontEndJob {
+    pub(crate) fn run(mut self) -> Vec<Complex32> {
+        self.nco.mix(&mut self.input[self.mixed..]);
+        let mut out = vec![Complex32::new(0.0, 0.0); self.outputs];
+        Resampler::fill(&self.taps, self.n_taps, &self.input, self.t, self.step, &mut out);
+        out
+    }
 }
 
 /// Multiplies x[i] by start step^i (a recurrence: for blocks of up to about 1000).
@@ -190,6 +238,7 @@ pub(crate) fn rotate(x: &mut [Complex32], start: Complex32, step: Complex32) {
 }
 
 /// Numerically controlled oscillator mixing the input down by `freq` (cycles per sample).
+#[derive(Clone)]
 pub struct Nco {
     phase: f64,
     pub freq: f64,
@@ -251,6 +300,36 @@ impl DcBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The deferred front end gives the samples of the direct one, in any division of the input.
+    #[test]
+    fn deferred_is_the_same() {
+        let x: Vec<Complex32> = (0..60_000).map(|i| Complex32::from_polar(1.0, (i as f32 * 0.37).sin() * 3.0 + i as f32 * 0.2)).collect();
+        for step in [1.09375, 1.0 + 1e-5, 0.8, 2.3] {
+            let (mut n1, mut r1) = (Nco::new(), Resampler::new(step, 0.427 / step.max(1.0)));
+            let (mut n2, mut r2) = (Nco::new(), Resampler::new(step, 0.427 / step.max(1.0)));
+            (n1.freq, n2.freq) = (0.0123, 0.0123);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let mut all = x.clone();
+            n1.mix(&mut all);
+            r1.process(&all, &mut a);
+            let mut at = 0;
+            for len in [1000, 40_000, 3, 60, 17, 5000, 0, 13_920] {
+                let job = r2.defer(&mut n2, x[at..at + len].to_vec());
+                let n = job.outputs;
+                let out = job.run();
+                assert_eq!(out.len(), n);
+                b.extend(out);
+                at += len;
+            }
+            assert_eq!(a.len(), b.len(), "step {step}");
+            let err = a.iter().zip(&b).map(|(a, b)| (a - b).norm()).fold(0.0f32, f32::max);
+            assert!(err < 2e-3, "step {step}: {err}");
+            // the input asked for is what it takes
+            let need = r2.input_for(500);
+            assert!(r2.defer(&mut n2, vec![Complex32::new(0.0, 0.0); need]).outputs >= 500);
+        }
+    }
 
     #[test]
     fn resampler_tone() {

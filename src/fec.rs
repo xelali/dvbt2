@@ -334,7 +334,10 @@ impl PlpDecoder {
                     let cells = weighted(&rx, noise, weights);
                     which
                         .par_iter()
-                        .map(|&i| decode_block8(&chain, dm, deint, &cells, rx.blocks[i], sampled(i), noise, max_iter))
+                        .map(|&i| {
+                            crate::urgent::run_all();
+                            decode_block8(&chain, dm, deint, &cells, rx.blocks[i], sampled(i), noise, max_iter)
+                        })
                         .collect()
                 }
                 _ => which.par_iter().map(|&i| decode_block(&chain, &blocks[i], noise, weights, max_iter, alpha, diag)).collect(),

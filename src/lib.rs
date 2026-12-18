@@ -62,6 +62,7 @@ mod freq_deint;
 mod pilots;
 mod prefetch;
 mod simd;
+mod urgent;
 mod tables;
 
 // internal building blocks, public for the examples and benchmarks only

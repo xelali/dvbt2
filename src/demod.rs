@@ -487,6 +487,29 @@ impl Demodulator {
         Ok(true)
     }
 
+    /// Appends `n` input samples to `raw`, without the DC offset. False at the end of the input.
+    fn read_raw(&mut self, src: &mut dyn SampleSource, raw: &mut Vec<Complex32>, n: usize) -> io::Result<bool> {
+        while raw.len() < n {
+            if self.stop.is_stopped() {
+                self.eof = true;
+            }
+            if self.eof {
+                return Ok(false);
+            }
+            self.raw.clear();
+            if src.read(&mut self.raw, READ_CHUNK.min(n - raw.len()))? == 0 {
+                self.eof = true;
+                return Ok(false);
+            }
+            self.dc.process(&mut self.raw);
+            if self.lock.is_none() {
+                self.raw_hist.extend_from_slice(&self.raw);
+            }
+            raw.extend_from_slice(&self.raw);
+        }
+        Ok(true)
+    }
+
     fn discard_before(&mut self, abs: u64) {
         if abs > self.base {
             let n = ((abs - self.base) as usize).min(self.buf.len());
@@ -575,10 +598,16 @@ impl Demodulator {
                 .name("dvbt2-equaliser".into())
                 .spawn_scoped(scope, move || {
                     // relative pilot noise of typical data symbols, over frames
-                    let mut symbol_noise = None;
+                    let mut symbol_noise: Option<f64> = None;
                     for job in job_rx {
-                        let sn = &mut symbol_noise;
-                        if out_tx.send(in_pool(stage_pool.as_deref(), move || job.equalise(sn))).is_err() {
+                        let mut sn = symbol_noise;
+                        let work = move || {
+                            let out = job.equalise(&mut sn);
+                            (out, sn)
+                        };
+                        let (out, sn) = in_pool(stage_pool.as_deref(), move || crate::urgent::install(work));
+                        symbol_noise = sn;
+                        if out_tx.send(out).is_err() {
                             break;
                         }
                     }
@@ -861,8 +890,11 @@ impl Demodulator {
 
         // data symbols
         let delay = p2cells.delay;
+        let Some(early) = self.start_ffts(src, &params, p2)? else { return Ok(false) };
         let gap = self.find_gap(src, &config.params, &post, p1_pos, p2)?;
-        let Some((ys, track, erased)) = self.demod_data(src, &config, p2, p2cells.symbols, gap.as_ref())? else { return Ok(false) };
+        let Some((ys, track, erased)) = self.demod_data(src, &config, p2, p2cells.symbols, gap.as_ref(), early)? else {
+            return Ok(false);
+        };
         if log::log_enabled!(log::Level::Debug) {
             let t: Vec<String> = track.timing.iter().zip(&track.phase).map(|(t, p)| format!("{t:.2}/{p:.2}")).collect();
             log::debug!("[debug] timing/phase per symbol (samples/rad): {}", t.join(" "));
@@ -1243,6 +1275,73 @@ impl Demodulator {
         Some((config, pre, post, noise))
     }
 
+    /// Reads the samples of the data symbols into the buffer and returns the spectra of the
+    /// symbols, assuming no samples are lost. None at the end of the input.
+    ///
+    /// Every symbol is a job for the thread pool (mixing, resampling, FFT) started as soon as its
+    /// samples are there: the front end would keep one thread busy.
+    fn start_ffts(&mut self, src: &mut dyn SampleSource, params: &FrameParams, p2: u64) -> io::Result<Option<Vec<Option<Vec<Complex32>>>>> {
+        let (n, k_total) = (params.fft_size, params.k_total);
+        let fft = self.fft(n);
+        let (tx, results) = std::sync::mpsc::channel();
+        let early = EarlyFfts { results };
+        let count = params.symbols() - params.n_p2;
+        // samples announced so far (the buffer holds those before)
+        let mut have = self.base + self.buf.len() as u64;
+        for i in 0..count {
+            let start = Self::symbol_start(p2, params.n_p2 + i, n, params.gi_len);
+            let end = start + n as u64;
+            let mut raw = Vec::new();
+            if have < end {
+                let need = self.rs.input_for((end - have) as usize);
+                // (with room for the history of the resampler)
+                raw.reserve_exact(need + 128);
+                if !self.read_raw(src, &mut raw, need)? {
+                    // the end of the input: what there is, for the buffer
+                    drop(tx);
+                    for (_, x, _) in early.finish(count) {
+                        self.buf.extend(x);
+                    }
+                    self.nco.mix(&mut raw);
+                    self.rs.process(&raw, &mut self.buf);
+                    return Ok(None);
+                }
+            }
+            let job = self.rs.defer(&mut self.nco, raw);
+            let first = have;
+            have += job.outputs as u64;
+            // the samples of the symbol the buffer holds already (those at the start of the frame)
+            let buffered = self.base + self.buf.len() as u64;
+            let head = if start < buffered { self.buf[(start - self.base) as usize..].iter().take(n).copied().collect() } else { Vec::new() };
+            let (tx, fft) = (tx.clone(), fft.clone());
+            crate::urgent::spawn(move || {
+                // (a panic here would abort the process; the caller misses the result)
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let x = job.run();
+                    let y = if head.len() == n {
+                        Some(symbol_spectrum(&fft, &head, k_total))
+                    } else if !head.is_empty() {
+                        let mut all = head;
+                        all.extend_from_slice(&x[..n - all.len()]);
+                        Some(symbol_spectrum(&fft, &all, k_total))
+                    } else {
+                        // (guard intervals are longer than the sample or two a job may exceed)
+                        start.checked_sub(first).and_then(|s| x.get(s as usize..s as usize + n)).map(|x| symbol_spectrum(&fft, x, k_total))
+                    };
+                    let _ = tx.send((i, x, y));
+                }));
+            });
+        }
+        drop(tx);
+        let mut spectra = Vec::with_capacity(count);
+        for (done, x, y) in early.finish(count) {
+            assert!(done, "a front end job failed");
+            self.buf.extend(x);
+            spectra.push(y);
+        }
+        Ok(Some(spectra))
+    }
+
     /// FFTs the data symbols of the frame, referring each one to the P2 symbol: the common
     /// phase and the linear phase (timing offset) against the previous symbol are removed.
     /// Returns all symbols of the frame (P2 first), the phase / timing track and which symbols
@@ -1255,6 +1354,7 @@ impl Demodulator {
         p2: u64,
         p2_symbols: Vec<Vec<Complex32>>,
         gap: Option<&Gap>,
+        early: Vec<Option<Vec<Complex32>>>,
     ) -> io::Result<Option<(Symbols, Track, Vec<bool>)>> {
         let params = &config.params;
         let n = params.fft_size;
@@ -1281,7 +1381,7 @@ impl Demodulator {
         // what refers every symbol to the P2 symbol: applied by the equaliser stage. (A symbol and
         // its reference are compared as received: the correction so far is the same for both.)
         let mut corrections = vec![Correction::default(); params.n_p2];
-        // the FFTs of all data symbols, in parallel: only the tracking below is sequential
+        // the FFTs of the data symbols are done but for those not where they were expected
         let starts: Vec<Option<u64>> = (params.n_p2..symbols)
             .map(|l| {
                 (!erased[l]).then(|| {
@@ -1301,7 +1401,14 @@ impl Demodulator {
         let (buf, base, k_total) = (&self.buf, self.base, params.k_total);
         let mut spectra: Vec<Option<Vec<Complex32>>> = starts
             .par_iter()
-            .map(|s| s.map(|s| symbol_spectrum(&fft, &buf[(s - base) as usize..(s - base) as usize + n], k_total)))
+            .zip(early)
+            .enumerate()
+            .map(|(i, (s, early))| {
+                s.map(|s| match early {
+                    Some(y) if s == Self::symbol_start(p2, params.n_p2 + i, n, params.gi_len) => y,
+                    _ => symbol_spectrum(&fft, &buf[(s - base) as usize..(s - base) as usize + n], k_total),
+                })
+            })
             .collect();
         for l in params.n_p2..symbols {
             if erased[l] {
@@ -1442,6 +1549,35 @@ fn symbol_spectrum(fft: &SymbolFft, x: &[Complex32], k_total: usize) -> Vec<Comp
 
 /// Range of the P2 data cells and the origin of all cells of a frame with it.
 type CellOrigin = (std::ops::Range<usize>, Arc<Vec<u32>>);
+
+/// Samples and spectrum of a symbol.
+type SymbolJob = (usize, Vec<Complex32>, Option<Vec<Complex32>>);
+
+/// The front end jobs of the data symbols of a frame, under way in the thread pool.
+struct EarlyFfts {
+    results: std::sync::mpsc::Receiver<SymbolJob>,
+}
+
+impl EarlyFfts {
+    /// Waits for all jobs: whether the job succeeded, its samples and spectrum, in order.
+    fn finish(self, n: usize) -> Vec<(bool, Vec<Complex32>, Option<Vec<Complex32>>)> {
+        use std::sync::mpsc::TryRecvError;
+        let mut done = vec![(false, Vec::new(), None); n];
+        loop {
+            let (i, x, y) = match self.results.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Disconnected) => return done,
+                // a thread of the pool takes part in the work (it may be the only one)
+                Err(TryRecvError::Empty) if rayon::yield_now() == Some(rayon::Yield::Executed) => continue,
+                Err(TryRecvError::Empty) => match self.results.recv() {
+                    Ok(r) => r,
+                    Err(_) => return done,
+                },
+            };
+            done[i] = (true, x, y);
+        }
+    }
+}
 
 /// Phase, phase slope over the carriers (rad/carrier) and gain that refer a symbol to the P2 symbol.
 #[derive(Clone, Copy)]
