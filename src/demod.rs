@@ -340,7 +340,8 @@ impl StopHandle {
     }
 }
 
-const READ_CHUNK: usize = 1 << 16;
+/// Samples read at a time: the front end's buffers stay in the second level cache.
+const READ_CHUNK: usize = 1 << 12;
 /// Longest T2 frame (250 ms) plus a P1, at the T2 sample rate (8 MHz).
 const SEARCH_LEN: usize = 2_300_000 + P1_LEN;
 
@@ -364,7 +365,7 @@ impl Demodulator {
             rf,
             dc: DcBlocker::new(1e-5),
             nco: Nco::new(),
-            rs: Resampler::new(fs_in / fs_t2, Self::cutoff(fs_in, fs_t2)),
+            rs: Resampler::new(fs_in / fs_t2, Self::band(fs_in, fs_t2)),
             raw: Vec::new(),
             raw_hist: Vec::new(),
             buf: Vec::new(),
@@ -408,9 +409,10 @@ impl Demodulator {
         (self.fs_in, self.rf)
     }
 
-    /// Resampler cutoff relative to the input rate: the Nyquist frequency of the slower side.
-    fn cutoff(fs_in: f64, fs_t2: f64) -> f64 {
-        0.5 * (fs_t2 / fs_in).min(1.0)
+    /// Half the bandwidth of the signal (27841 of 32768 carriers at most, with a margin for the
+    /// frequency offset) relative to the input rate.
+    fn band(fs_in: f64, fs_t2: f64) -> f64 {
+        0.427 * fs_t2 / fs_in
     }
 
     fn fft(&mut self, n: usize) -> Arc<dyn Fft<f32>> {
@@ -469,7 +471,7 @@ impl Demodulator {
         self.nco = Nco::new();
         self.nco.freq = self.cfo * self.fs_t2 / self.fs_in;
         self.nco.mix(&mut raw);
-        self.rs = Resampler::new(self.rs.step, Self::cutoff(self.fs_in, self.fs_t2));
+        self.rs = Resampler::new(self.rs.step, Self::band(self.fs_in, self.fs_t2));
         self.buf.clear();
         self.base = abs.saturating_sub(margin as u64);
         self.rs.process(&raw, &mut self.buf);
@@ -488,18 +490,13 @@ impl Demodulator {
         self.nco.freq = self.cfo * self.fs_t2 / self.fs_in;
         let s = (from.saturating_sub(self.base) as usize).min(self.buf.len());
         let w = -2.0 * PI * df;
-        let mut rot = Complex32::new(1.0, 0.0);
-        let step = Complex32::new(w.cos() as f32, w.sin() as f32);
-        for (i, x) in self.buf[s..].iter_mut().enumerate() {
-            if i % 1024 == 0 {
-                let ph = w * i as f64;
-                rot = Complex32::new(ph.cos() as f32, ph.sin() as f32);
-            }
-            *x *= rot;
-            rot *= step;
+        let buffered = &mut self.buf[s..];
+        for (i, x) in buffered.chunks_mut(1024).enumerate() {
+            let ph = w * (i * 1024) as f64;
+            crate::dsp::rotate(x, Complex32::new(ph.cos() as f32, ph.sin() as f32), Complex32::new(w.cos() as f32, w.sin() as f32));
         }
         // the samples to come continue with the phase the buffered ones end with
-        self.nco.advance(w * (self.buf.len() - s) as f64);
+        self.nco.advance(w * buffered.len() as f64);
         self.update_stats_offsets();
     }
 
@@ -2152,14 +2149,9 @@ fn rotate_linear(y: &mut [Complex32], phase: f64, slope: f64, kref: f64) {
         return;
     }
     let step = Complex32::from_polar(1.0, -slope as f32);
-    let mut rot = Complex32::new(1.0, 0.0);
-    for (k, v) in y.iter_mut().enumerate() {
-        if k % 512 == 0 {
-            let ph = -(phase + slope * (k as f64 - kref));
-            rot = Complex32::new(ph.cos() as f32, ph.sin() as f32);
-        }
-        *v *= rot;
-        rot *= step;
+    for (c, y) in y.chunks_mut(512).enumerate() {
+        let ph = -(phase + slope * ((c * 512) as f64 - kref));
+        crate::dsp::rotate(y, Complex32::new(ph.cos() as f32, ph.sin() as f32), step);
     }
 }
 

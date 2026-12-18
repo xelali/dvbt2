@@ -58,6 +58,7 @@ mod push;
 mod chanest;
 mod freq_deint;
 mod pilots;
+mod simd;
 mod tables;
 
 // internal building blocks, public for the examples and benchmarks only

@@ -13,7 +13,7 @@ fn main() {
     let mut src = FileSource::open(Path::new(path), None, None, None, skip, Some(length)).unwrap();
     let mut raw = Vec::new();
     while src.read(&mut raw, 1 << 20).unwrap() > 0 {}
-    let mut rs = Resampler::new(src.sample_rate() / T2_SAMPLE_RATE, 0.5);
+    let mut rs = Resampler::new(src.sample_rate() / T2_SAMPLE_RATE, 0.427 * T2_SAMPLE_RATE / src.sample_rate());
     let mut x = Vec::new();
     rs.process(&raw, &mut x);
     let p = P1Detector::new();
