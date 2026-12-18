@@ -57,6 +57,7 @@ mod bch;
 mod cell;
 mod push;
 mod chanest;
+mod demap8;
 mod freq_deint;
 mod pilots;
 mod prefetch;
@@ -72,6 +73,8 @@ pub mod dsp;
 pub mod fft;
 #[doc(hidden)]
 pub mod ldpc;
+#[doc(hidden)]
+pub mod ldpc8;
 #[doc(hidden)]
 pub mod ldpc_qc;
 #[doc(hidden)]

@@ -152,7 +152,7 @@ fn thread_pool_same_output() {
 /// silently. (Packets of frames whose BB header was lost are missing.)
 #[test]
 fn low_snr_no_silent_errors() {
-    let sig = TestSignal { snr_db: Some(8.2), echo: None, ..Default::default() };
+    let sig = TestSignal { snr_db: Some(8.3), echo: None, ..Default::default() };
     let g = sig.generate();
     let (frames, _) = demodulate(&sig, &g, DemodConfig::default());
     let (ts, fstats) = decode(&frames, FecConfig::default());

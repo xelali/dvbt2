@@ -48,6 +48,12 @@ impl Cell {
         f32::from_bits((((self.0 & 0xfff) as i32 + VAR_BASE) << VAR_SHIFT) as u32)
     }
 
+    /// The same value with another variance.
+    #[inline(always)]
+    pub(crate) fn with_var(self, var: f32) -> Cell {
+        Cell((self.0 & !0xfff) | Cell::pack(0, 0, var).0)
+    }
+
     /// The equalised value.
     #[inline(always)]
     pub fn value(self) -> Complex32 {
@@ -72,6 +78,8 @@ mod tests {
             let c = Cell::new(Complex32::new(re, im), csi);
             assert!((c.value() - Complex32::new(re, im)).norm() < 0.006, "{c:?}");
             assert!((c.csi() / csi - 1.0).abs() < 0.01, "{} {csi}", c.csi());
+            let d = c.with_var(c.var() * 2.0);
+            assert!(d.value() == c.value() && (d.csi() * 2.0 / csi - 1.0).abs() < 0.02);
         }
         // out of range
         assert!(Cell::new(Complex32::new(9.0, -9.0), 0.0).value().re > 3.1);

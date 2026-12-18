@@ -2,18 +2,22 @@
 
 use num_complex::Complex32;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crate::bbframe::{bb_scrambler, BbHeader, TsAssembler, TsStats};
 use crate::bch::{Bch, BchResult};
+use crate::cell::Cell;
+use crate::demap8::{DemapScratch, Demapper8};
 use crate::demap::{n_parity, BitDeinterleaver, Demapper};
 use crate::demod::FrameCells;
 use crate::error::{panic_message, Error};
 use crate::ldpc::{self, LdpcCode};
+use crate::ldpc8::{Ldpc8, Scratch8, STRIDE};
 use crate::ldpc_qc::{QcLdpc, QcScratch, QcScratch16};
 use crate::params::Effort;
-use crate::plp::{FecBlockCells, PlpCoding, PlpDeinterleaver};
+use crate::plp::{BlockPos, FecBlockCells, PlpCells, PlpCoding, PlpDeinterleaver};
 
 /// PLP decoder statistics.
 #[derive(Clone, Debug, Default)]
@@ -92,6 +96,9 @@ struct Chain {
     demapper: Demapper,
     bitdeint: BitDeinterleaver,
     ldpc: QcLdpc,
+    /// The fast path: cells to 8 bit LLRs to the 8 bit decoder.
+    demapper8: Option<Demapper8>,
+    ldpc8: Ldpc8,
     /// Encoder, to rebuild codewords that only BCH could correct.
     encoder: LdpcCode,
     bch: Bch,
@@ -123,6 +130,11 @@ pub struct PlpDecoder {
 /// first block that decodes brings full decoding back within the frame.
 const PROBE_AFTER: u32 = 2;
 const PROBE_BLOCKS: usize = 12;
+
+/// The noise of a frame and of its carriers is measured on every this many-th FEC block (the
+/// cells of a block reach the carriers pseudo-randomly), on at least `NOISE_BLOCKS` if it has them.
+const NOISE_STEP: usize = 16;
+const NOISE_BLOCKS: usize = 11;
 
 struct BlockResult {
     bb: Vec<u8>,
@@ -220,10 +232,15 @@ impl PlpDecoder {
         let bch = Bch::new(normal, t);
         let k_bch = k_ldpc - bch.parity;
         self.deint = Some(PlpDeinterleaver::new(coding.clone(), cfg.num_blocks_max as usize));
+        let demapper = Demapper::new(coding.constellation, coding.rotation);
+        let bitdeint = BitDeinterleaver::new(coding.constellation, coding.fec, coding.rate);
+        let qc = QcLdpc::new(table);
         let chain = Chain {
-            demapper: Demapper::new(coding.constellation, coding.rotation),
-            bitdeint: BitDeinterleaver::new(coding.constellation, coding.fec, coding.rate),
-            ldpc: QcLdpc::new(table),
+            demapper8: Demapper8::new(&demapper, &bitdeint, coding.constellation, coding.rotation, coding.fec, coding.rate),
+            ldpc8: Ldpc8::new(&qc),
+            demapper,
+            bitdeint,
+            ldpc: qc,
             encoder: LdpcCode::new(table),
             bch,
             scrambler: bb_scrambler(k_bch / 8),
@@ -233,31 +250,6 @@ impl PlpDecoder {
         let c = Arc::new(chain);
         self.chain = Some(c.clone());
         Some(c)
-    }
-
-    /// Folds the per carrier errors measured with the decoded codewords into `carrier_noise`.
-    /// Returns true when some carrier became clearly noisier than known before.
-    fn update_carrier_noise(&mut self, results: &[BlockResult], k_total: usize, noise: f32) -> bool {
-        let mut acc = vec![(0.0f64, 0u32); k_total];
-        for r in results {
-            for &(o, e) in &r.errors {
-                let k = (o & 0xffff) as usize;
-                if k < k_total {
-                    acc[k].0 += e as f64;
-                    acc[k].1 += 1;
-                }
-            }
-        }
-        let mut changed = false;
-        for (v, &(sum, n)) in self.carrier_noise.iter_mut().zip(&acc) {
-            if n > 0 {
-                let m = (sum / n as f64) as f32;
-                let old = *v;
-                *v = if old == 0.0 { m } else { 0.8 * old + 0.2 * m };
-                changed |= *v > 2.0 * old.max(noise);
-            }
-        }
-        changed
     }
 
     /// Decodes the PLP cells of one frame, appending TS packets to `out` (none when the PLP is
@@ -284,7 +276,23 @@ impl PlpDecoder {
     fn decode_frame(&mut self, frame: &FrameCells, out: &mut Vec<u8>) {
         let Some(chain) = self.setup(frame) else { return };
         let Some(deint) = self.deint.as_mut() else { return };
-        let Some(blocks) = deint.frame(&frame.post, &frame.cells, &frame.origin) else { return };
+        let Some(rx) = deint.collect(&frame.post, &frame.cells, &frame.origin) else { return };
+        let deint = &*deint;
+        let k_total = frame.params.k_total;
+        if self.carrier_noise.len() != k_total {
+            self.carrier_noise = vec![0.0; k_total];
+            self.carrier_noise_dd = vec![0.0; k_total];
+        }
+        // LLR calibration and confidently wrong bits of every decoded block (slow)
+        let diag = log::log_enabled!(target: "dvbt2::ldpc", log::Level::Trace);
+        let reference = self.alpha != 1.0 || diag || chain.demapper8.is_none();
+        // the blocks the noise is measured on: all until the carriers are known
+        let n_blocks = rx.blocks.len();
+        let step = if reference || self.carrier_noise.iter().all(|&v| v == 0.0) { 1 } else { (n_blocks / NOISE_BLOCKS).clamp(1, NOISE_STEP) };
+        let first = self.stats.frames as usize % step;
+        let blocks: Vec<FecBlockCells> =
+            (first..n_blocks).into_par_iter().step_by(step).map(|i| deint.block(&rx, rx.blocks[i])).collect();
+        let sampled = |i: usize| (i % step == first).then(|| &blocks[i / step]);
         self.stats.frames += 1;
         if self.config.monitor_points > 0 {
             let total: usize = blocks.iter().map(|b| b.cells.len()).sum();
@@ -292,17 +300,12 @@ impl PlpDecoder {
             self.points.clear();
             self.points.extend(blocks.iter().flat_map(|b| &b.cells).step_by(step).map(|&c| chain.demapper.derotate(c)));
         }
-        let k_total = frame.params.k_total;
         // decision directed error of every carrier: finds strong narrowband interference
         // even when no codeword can be decoded (near threshold)
         let (noise, mer, dd) = chain.demapper.noise(&blocks, k_total);
         self.stats.mer_db = mer;
         // noise of every carrier (narrowband interference, DC leakage), measured with the
         // codewords of the previous frames
-        if self.carrier_noise.len() != k_total {
-            self.carrier_noise = vec![0.0; k_total];
-            self.carrier_noise_dd = vec![0.0; k_total];
-        }
         let (sum, cnt) = dd.iter().fold((0.0, 0u32), |a, b| (a.0 + b.0, a.1 + b.1));
         let mean = sum / cnt.max(1) as f64;
         for (v, &(e, n)) in self.carrier_noise_dd.iter_mut().zip(&dd) {
@@ -322,28 +325,36 @@ impl PlpDecoder {
             .collect();
         let max_iter = self.config.max_iterations;
         let alpha = self.alpha;
-        // LLR calibration and confidently wrong bits of every decoded block (slow)
-        let diag = log::log_enabled!(target: "dvbt2::ldpc", log::Level::Trace);
         let weighting = self.config.carrier_weighting;
-        let decode = |b: &FecBlockCells, cn: &[f32]| {
+        // decodes the blocks `which` with the noise `cn` of the carriers
+        let decode = |which: &[usize], cn: &[f32]| -> Vec<BlockResult> {
             let weights = if weighting { Some(cn) } else { None };
-            decode_block(&chain, b, noise, weights, max_iter, alpha, diag)
+            match &chain.demapper8 {
+                Some(dm) if !reference => {
+                    let cells = weighted(&rx, noise, weights);
+                    which
+                        .par_iter()
+                        .map(|&i| decode_block8(&chain, dm, deint, &cells, rx.blocks[i], sampled(i), noise, max_iter))
+                        .collect()
+                }
+                _ => which.par_iter().map(|&i| decode_block(&chain, &blocks[i], noise, weights, max_iter, alpha, diag)).collect(),
+            }
         };
+        let all: Vec<usize> = (0..n_blocks).collect();
         let mut results: Vec<BlockResult> = if self.hopeless_frames >= PROBE_AFTER {
             // nothing decoded for a while: a few blocks spread over the frame (every TI block)
             // first, the others only if one of them decodes
-            let stride = blocks.len().div_ceil(PROBE_BLOCKS).max(1);
-            let probes: Vec<usize> = (0..blocks.len()).step_by(stride).collect();
-            let mut res: Vec<Option<BlockResult>> = (0..blocks.len()).map(|_| None).collect();
-            let tried: Vec<BlockResult> = probes.par_iter().map(|&i| decode(&blocks[i], &weights_now)).collect();
+            let stride = n_blocks.div_ceil(PROBE_BLOCKS).max(1);
+            let probes: Vec<usize> = (0..n_blocks).step_by(stride).collect();
+            let mut res: Vec<Option<BlockResult>> = (0..n_blocks).map(|_| None).collect();
+            let tried = decode(&probes, &weights_now);
             let any = tried.iter().any(|r| r.ok);
             for (&i, r) in probes.iter().zip(tried) {
                 res[i] = Some(r);
             }
             if any {
-                let rest: Vec<usize> = (0..blocks.len()).filter(|&i| res[i].is_none()).collect();
-                let got: Vec<BlockResult> = rest.par_iter().map(|&i| decode(&blocks[i], &weights_now)).collect();
-                for (&i, r) in rest.iter().zip(got) {
+                let rest: Vec<usize> = (0..n_blocks).filter(|&i| res[i].is_none()).collect();
+                for (&i, r) in rest.iter().zip(decode(&rest, &weights_now)) {
                     res[i] = Some(r);
                 }
             }
@@ -351,21 +362,21 @@ impl PlpDecoder {
                 .map(|r| r.unwrap_or(BlockResult { bb: Vec::new(), ok: false, iterations: None, bch: BchResult::Failed, errors: Vec::new() }))
                 .collect()
         } else {
-            blocks.par_iter().map(|b| decode(b, &weights_now)).collect()
+            decode(&all, &weights_now)
         };
         if results.iter().any(|r| r.ok) {
             self.hopeless_frames = 0;
         } else {
             self.hopeless_frames += 1;
         }
-        let changed = self.update_carrier_noise(&results, k_total, noise);
+        let changed = update_carrier_noise(&mut self.carrier_noise, &results, noise);
         // Blocks that failed with the carrier noise known from earlier frames are decoded again
         // with this frame's measurement: spurs are learnt within the first frame, and a frame
         // is not lost when they move (retuning, gain steps).
         let failed: Vec<usize> = (0..results.len()).filter(|&i| !results[i].ok).collect();
         if self.config.retry && weighting && changed && !failed.is_empty() && failed.len() < results.len() {
             let cn = self.carrier_noise.clone();
-            let retry: Vec<BlockResult> = failed.par_iter().map(|&i| decode(&blocks[i], &cn)).collect();
+            let retry = decode(&failed, &cn);
             for (&i, r) in failed.iter().zip(retry) {
                 self.stats.retried += 1;
                 self.stats.retried_ok += r.ok as u64;
@@ -396,6 +407,122 @@ impl PlpDecoder {
     }
 }
 
+/// Folds the per carrier errors measured with the decoded codewords into `known`.
+/// Returns true when some carrier became clearly noisier than known before.
+fn update_carrier_noise(known: &mut [f32], results: &[BlockResult], noise: f32) -> bool {
+    let k_total = known.len();
+    let mut acc = vec![(0.0f64, 0u32); k_total];
+    for r in results {
+        for (i, &(o, e)) in r.errors.iter().enumerate() {
+            // the carriers of a block's cells come in pseudo-random order
+            if let Some(&(next, _)) = r.errors.get(i + 16) {
+                crate::prefetch::write(&acc, (next & 0xffff) as usize);
+            }
+            let k = (o & 0xffff) as usize;
+            if k < k_total {
+                acc[k].0 += e as f64;
+                acc[k].1 += 1;
+            }
+        }
+    }
+    let mut changed = false;
+    for (v, &(sum, n)) in known.iter_mut().zip(&acc) {
+        if n > 0 {
+            let m = (sum / n as f64) as f32;
+            let old = *v;
+            *v = if old == 0.0 { m } else { 0.8 * old + 0.2 * m };
+            changed |= *v > 2.0 * old.max(noise);
+        }
+    }
+    changed
+}
+
+/// Noise of a carrier relative to the average above which its cells count less.
+const NOISY_CARRIER: f32 = 1.25;
+
+/// The cells of an interleaving frame weighted with the noise of their carriers; as they are when
+/// no carrier is noisier than the others.
+fn weighted<'a>(rx: &'a PlpCells, noise: f32, carrier_noise: Option<&[f32]>) -> Cow<'a, [Cell]> {
+    const CHUNK: usize = 1 << 14;
+    let penalty: Vec<f32> =
+        carrier_noise.unwrap_or_default().iter().map(|&v| if v > NOISY_CARRIER * noise { v / noise } else { 1.0 }).collect();
+    if rx.origin.is_empty() || penalty.iter().all(|&p| p == 1.0) {
+        return Cow::Borrowed(&rx.cells);
+    }
+    let mut out = vec![Cell::default(); rx.cells.len()];
+    out.par_chunks_mut(CHUNK).enumerate().for_each(|(c, out)| {
+        let from = c * CHUNK;
+        for ((o, &x), &k) in out.iter_mut().zip(&rx.cells[from..]).zip(&rx.origin[from..]) {
+            *o = x.with_var(x.var() * penalty.get((k & 0xffff) as usize).copied().unwrap_or(1.0));
+        }
+    });
+    Cow::Owned(out)
+}
+
+/// Working memory of the fast path.
+#[derive(Default)]
+struct BlockScratch {
+    cells: Vec<Cell>,
+    demap: DemapScratch,
+    app: Vec<i8>,
+    ldpc: Scratch8,
+}
+
+/// Decodes a FEC block in 8 bit fixed point. `sample`: its cells, when the noise of their
+/// carriers is to be measured.
+#[allow(clippy::too_many_arguments)]
+fn decode_block8(
+    chain: &Chain,
+    dm: &Demapper8,
+    deint: &PlpDeinterleaver,
+    rx: &[Cell],
+    pos: BlockPos,
+    sample: Option<&FecBlockCells>,
+    noise: f32,
+    max_iter: usize,
+) -> BlockResult {
+    SCRATCH8.with(|sc| {
+        let sc = &mut *sc.borrow_mut();
+        sc.cells.resize(dm.cells_len(), Cell::default());
+        sc.app.resize(chain.ldpc8.len(), 0);
+        let cells = &mut sc.cells[..];
+        deint.for_cells(rx, pos, |q, i| cells[q] = rx[i]);
+        dm.llr(&chain.demapper, cells, noise, &mut sc.demap, &mut sc.app);
+        let iterations = chain.ldpc8.decode(&mut sc.app, &mut sc.ldpc, max_iter);
+        let mut bytes = chain.ldpc8.hard_bytes(&sc.app, chain.ldpc.k / 8);
+        let bch = chain.bch.decode(&mut bytes);
+        let errors = match sample {
+            Some(blk) if iterations.is_some() && bch == BchResult::Clean => {
+                carrier_errors(chain, blk, |a| (sc.app[a / 360 * STRIDE + a % 360] < 0) as u8)
+            }
+            _ => Vec::new(),
+        };
+        bytes.truncate(chain.k_bch / 8);
+        for (b, s) in bytes.iter_mut().zip(&chain.scrambler) {
+            *b ^= s;
+        }
+        BlockResult { bb: bytes, ok: bch != BchResult::Failed, iterations, bch, errors }
+    })
+}
+
+/// (origin, squared error x |H|^2) per axis of the cells of a block whose transmitted codeword
+/// is known (`bit`).
+fn carrier_errors(chain: &Chain, blk: &FecBlockCells, bit: impl Fn(usize) -> u8) -> Vec<(u32, f32)> {
+    let bits = chain.coding.constellation.bits();
+    let mut y = [0u8; 8];
+    let mut errors = Vec::with_capacity(2 * blk.origin.len());
+    for (q, (o, addr)) in blk.origin.iter().zip(chain.bitdeint.addr.chunks_exact(bits)).enumerate() {
+        for (y, &a) in y.iter_mut().zip(addr) {
+            *y = bit(a as usize);
+        }
+        let e = blk.cells[q] - chain.demapper.point(&y[..bits]);
+        errors.push((o[0], e.re * e.re * blk.csi_re[q]));
+        errors.push((o[1], e.im * e.im * blk.csi_im[q]));
+    }
+    errors
+}
+
+/// Decodes a FEC block with floating point LLRs (experiments and diagnostics).
 fn decode_block(
     chain: &Chain,
     blk: &FecBlockCells,
@@ -450,17 +577,7 @@ fn decode_block(
             chain.ldpc.natural_to_tx(&cw)
         };
         let bits = chain.coding.constellation.bits();
-        let mut y = [0u8; 8];
-        errors.reserve(2 * blk.cells.len());
-        for q in 0..blk.cells.len() {
-            for b in 0..bits {
-                y[b] = cw[chain.bitdeint.addr[q * bits + b] as usize];
-            }
-            let x = chain.demapper.point(&y[..bits]);
-            let e = blk.cells[q] - x;
-            errors.push((blk.origin[q][0], e.re * e.re * blk.csi_re[q]));
-            errors.push((blk.origin[q][1], e.im * e.im * blk.csi_im[q]));
-        }
+        errors = carrier_errors(chain, blk, |a| cw[a]);
         if let Some(ch) = channel {
             // LLR calibration: error rate per |LLR| bin against 1/(1+e^|L|)
             let mut bins = [(0usize, 0usize); 12];
@@ -491,6 +608,7 @@ fn decode_block(
 }
 
 thread_local! {
+    static SCRATCH8: std::cell::RefCell<BlockScratch> = std::cell::RefCell::new(BlockScratch::default());
     static SCRATCH: std::cell::RefCell<QcScratch> = std::cell::RefCell::new(QcScratch::default());
     static SCRATCH16: std::cell::RefCell<QcScratch16> = std::cell::RefCell::new(QcScratch16::default());
 }

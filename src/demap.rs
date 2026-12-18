@@ -70,7 +70,7 @@ pub fn n_parity(fec: FecType, rate: CodeRate) -> usize {
 }
 
 /// Column twist parameters and demultiplexer of a constellation / FEC combination.
-fn tables(c: Constellation, fec: FecType, rate: CodeRate) -> (Option<&'static [usize]>, &'static [usize]) {
+pub(crate) fn tables(c: Constellation, fec: FecType, rate: CodeRate) -> (Option<&'static [usize]>, &'static [usize]) {
     use CodeRate::*;
     use Constellation::*;
     use FecType::*;
@@ -122,12 +122,12 @@ pub struct Demapper {
     c: Constellation,
     rotation: bool,
     bits: usize,
-    per_axis: usize,
+    pub(crate) per_axis: usize,
     /// PAM levels of one axis in units of the normalised constellation, with their Gray bits.
     levels: Vec<(f32, u8)>,
-    rot: Complex32,
+    pub(crate) rot: Complex32,
     /// Level spacing / 2 (normalised constellation units).
-    step: f32,
+    pub(crate) step: f32,
     /// Level of every Gray label.
     by_label: Vec<f32>,
     /// For level i and bit b: the nearest levels below and above i whose bit b differs
@@ -138,14 +138,14 @@ pub struct Demapper {
     dd_curve: Vec<(f32, f32)>,
     /// Gray labelling as folds of the axis (see `axis_llr`): for every fold depth the label
     /// bit it decides and its polarity. None: a labelling that does not fold (not DVB-T2).
-    fold: Option<[(usize, u8); 4]>,
+    pub(crate) fold: Option<[(usize, u8); 4]>,
 }
 
 /// Rotated constellations: weight ratio of the I and Q components of a cell above which the
 /// cell is demapped in two dimensions. With very different weights (one component in a
 /// fade, or lost with input samples) the per axis demapping after derotation leaves both
 /// axes almost without information, while the reliable component alone still tells most bits.
-const UNEQUAL_WEIGHTS: f32 = 32.0;
+pub(crate) const UNEQUAL_WEIGHTS: f32 = 32.0;
 
 /// The decision directed noise measurement uses every this many-th cell of a FEC block: cells
 /// reach the carriers pseudo-randomly through the interleavers, so every carrier is still
@@ -263,7 +263,7 @@ impl Demapper {
     /// `wi`, `wq` of its components, over all constellation points. Per I level the weighted
     /// distance is a convex quadratic in the Q level: its nearest level and, for every bit, the
     /// nearest levels with the other bit value give the minima, as in `llr`.
-    fn llr_2d(&self, y: Complex32, wi: f32, wq: f32, noise: f32, out: &mut Vec<f32>) {
+    pub(crate) fn llr_2d(&self, y: Complex32, wi: f32, wq: f32, noise: f32, out: &mut Vec<f32>) {
         let (c, s) = (self.rot.re, self.rot.im);
         let m = self.levels.len();
         let pa = self.per_axis;
@@ -367,6 +367,11 @@ impl Demapper {
                 for blk in group {
                     // every NOISE_SUBSAMPLE-th cell: plenty for the statistics
                     for q in (0..blk.cells.len()).step_by(NOISE_SUBSAMPLE) {
+                        // the per carrier sums are reached in pseudo-random order
+                        if let Some(o) = blk.origin.get(q + 8 * NOISE_SUBSAMPLE) {
+                            crate::prefetch::write(&acc.3, (o[0] & 0xffff) as usize);
+                            crate::prefetch::write(&acc.3, (o[1] & 0xffff) as usize);
+                        }
                         let (zq, wq) = self.prepare_cell(blk.cells[q], blk.csi_re[q], blk.csi_im[q]);
                         for (a, y) in [zq.re, zq.im].into_iter().enumerate() {
                             let (x, _) = self.nearest(y);

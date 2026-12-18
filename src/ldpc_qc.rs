@@ -75,6 +75,11 @@ impl QcLdpc {
         QcLdpc { n, k, layers, edges }
     }
 
+    /// The edges of every layer: bit group, shift, lane 0 not connected.
+    pub(crate) fn layer_edges(&self) -> impl Iterator<Item = impl Iterator<Item = (usize, usize, bool)>> {
+        self.layers.iter().map(|l| l.iter().map(|e| (e.group as usize, e.shift as usize, e.masked)))
+    }
+
     /// Natural codeword order (parity p[0..M]) to transmitted order.
     pub fn natural_to_tx(&self, natural: &[u8]) -> Vec<u8> {
         let q = (self.n - self.k) / Z;

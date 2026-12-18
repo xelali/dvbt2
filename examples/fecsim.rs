@@ -4,6 +4,7 @@
 //! fecsim [blocks per point] [snr dB ...]
 use dvbt2::demap::{BitDeinterleaver, Demapper};
 use dvbt2::ldpc::{self, CheckRule, LdpcCode};
+use dvbt2::ldpc8::{Ldpc8, Scratch8, STRIDE};
 use dvbt2::ldpc_qc::{QcLdpc, QcScratch, QcScratch16};
 use dvbt2::params::{CodeRate, Constellation, FecType};
 use dvbt2::plp::FecBlockCells;
@@ -53,12 +54,14 @@ fn main() {
     let table = ldpc::table(fec, rate).unwrap();
     let enc = LdpcCode::new(table);
     let dec = QcLdpc::new(table);
+    let dec8 = Ldpc8::new(&dec);
     let bd = BitDeinterleaver::new(c, fec, rate);
     let dm = Demapper::new(c, true);
     let bits = c.bits();
     let cells = enc.n / bits;
     println!("{c:?} rotated, LDPC {rate:?} {}, AWGN, {blocks} blocks per point", enc.n);
     for &snr in &snrs {
+        let its = std::sync::atomic::AtomicUsize::new(0);
         let sigma2 = 10f32.powf(-snr / 10.0);
         let res: Vec<(bool, bool, f32)> = (0..blocks)
             .into_par_iter()
@@ -109,9 +112,21 @@ fn main() {
                         enc.decode(&mut nat, &mut msg, iters, rule);
                         ok[j] = nat.iter().zip(&cw).all(|(l, &b)| (*l < 0.0) as u8 == b);
                     } else {
-                        if std::env::var("FIXED").is_ok() {
+                        if std::env::var("FX8").is_ok() {
+                            let scale = env("FX8", 4.0);
+                            let mut app = vec![0i8; dec8.len()];
+                            for (i, &l) in llr.iter().enumerate() {
+                                app[i / 360 * STRIDE + i % 360] = (l * scale).round().clamp(-127.0, 127.0) as i8;
+                            }
+                            let it = dec8.decode(&mut app, &mut Scratch8::default(), iters);
+                            its.fetch_add(it.unwrap_or(iters), std::sync::atomic::Ordering::Relaxed);
+                            for (i, l) in llr.iter_mut().enumerate() {
+                                *l = app[i / 360 * STRIDE + i % 360] as f32;
+                            }
+                        } else if std::env::var("FIXED").is_ok() {
                             let mut sc = QcScratch16::default();
-                            dec.decode_fixed(&mut llr, &mut sc, iters);
+                            let it = dec.decode_fixed(&mut llr, &mut sc, iters);
+                            its.fetch_add(it.unwrap_or(iters), std::sync::atomic::Ordering::Relaxed);
                         } else {
                             let mut sc = QcScratch::default();
                             dec.decode(&mut llr, &mut sc, iters, alpha);
@@ -126,10 +141,11 @@ fn main() {
         let fer_est = res.iter().filter(|r| !r.1).count() as f64 / blocks as f64;
         let ratio = res.iter().map(|r| r.2).sum::<f32>() / blocks as f32;
         println!(
-            "SNR {snr:5.1} dB: block errors {:5.1}% (true noise), {:5.1}% (estimated noise, {:.1} dB low)",
+            "SNR {snr:5.1} dB: block errors {:5.1}% (true noise), {:5.1}% (estimated noise, {:.1} dB low), {:.1} iterations",
             100.0 * fer_true,
             100.0 * fer_est,
-            -10.0 * ratio.log10()
+            -10.0 * ratio.log10(),
+            its.load(std::sync::atomic::Ordering::Relaxed) as f64 / (2 * blocks) as f64
         );
     }
 }
