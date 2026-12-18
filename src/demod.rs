@@ -877,7 +877,7 @@ impl Demodulator {
         *job = Some(EqJob {
             frame,
             config,
-            ys,
+            symbols: ys,
             delay,
             p2_cells: (cells, csi),
             p2_data,
@@ -1255,7 +1255,7 @@ impl Demodulator {
         p2: u64,
         p2_symbols: Vec<Vec<Complex32>>,
         gap: Option<&Gap>,
-    ) -> io::Result<Option<(Vec<Vec<Complex32>>, Track, Vec<bool>)>> {
+    ) -> io::Result<Option<(Symbols, Track, Vec<bool>)>> {
         let params = &config.params;
         let n = params.fft_size;
         let fft = self.fft(n);
@@ -1278,6 +1278,9 @@ impl Demodulator {
         // the symbol the next one is referred to (not one lost with input samples; none when
         // the P2 symbol was lost: the first symbol after the gap is the reference)
         let mut reference = Some(params.n_p2 - 1).filter(|&l| !erased[l]);
+        // what refers every symbol to the P2 symbol: applied by the equaliser stage. (A symbol and
+        // its reference are compared as received: the correction so far is the same for both.)
+        let mut corrections = vec![Correction::default(); params.n_p2];
         // the FFTs of all data symbols, in parallel: only the tracking below is sequential
         let starts: Vec<Option<u64>> = (params.n_p2..symbols)
             .map(|l| {
@@ -1303,21 +1306,24 @@ impl Demodulator {
         for l in params.n_p2..symbols {
             if erased[l] {
                 ys.push(vec![Complex32::new(0.0, 0.0); params.k_total]);
+                corrections.push(Correction::default());
                 track.push(phase, slope, n, 0.0);
                 continue;
             }
             let mut y = spectra[l - params.n_p2].take().unwrap();
-            // apply the correction of the previous symbol first, then measure the small
-            // residual: it stays within the unambiguous range of the phase slope
-            rotate_linear(&mut y, phase, slope, kref);
+            // the residual against the correction of the previous symbol is small: it stays
+            // within the unambiguous range of the phase slope
             let Some(last) = reference.filter(|_| destroyed < MAX_DESTROYED) else {
                 destroyed = 0;
                 reference = Some(l);
                 track.push(phase, slope, n, 1.0);
                 ys.push(y);
+                corrections.push(Correction { phase, slope, gain: 1.0 });
                 continue;
             };
             let slope_before = slope;
+            // part of the slope applied already
+            let mut applied = 0.0;
             let common = &config.common[&(config.kind(last), config.kind(l))];
             let (mp, mc) = (config.map(last), config.map(l));
             let (sp, sc) = (pn_sign(last), pn_sign(l));
@@ -1328,20 +1334,23 @@ impl Demodulator {
                 let ds = search_slope(common, &y, prev, mc, mp, sc, sp, n, kref);
                 rotate_linear(&mut y, 0.0, ds, kref);
                 slope += ds;
+                applied = ds;
             }
             let half = common.len() / 2;
             let mut acc = [Complex32::new(0.0, 0.0); 2];
             let mut kbar = [0.0f64; 2];
             // log amplitude ratio per pilot: sum and sum of squares
             let (mut lr, mut lr2) = (0.0f64, 0.0f64);
+            let gain2 = corrections[last].gain * corrections[last].gain;
             for (i, &k) in common.iter().enumerate() {
                 let k = k as usize;
-                let r = ((prev[k].norm() * mc.pilot[k].abs() + 1e-20) / (y[k].norm() * mp.pilot[k].abs() + 1e-20)).ln() as f64;
+                let power = |v: Complex32, p: f32| v.norm_sqr() * p * p + 1e-30;
+                let r = 0.5 * (gain2 * power(prev[k], mc.pilot[k]) / power(y[k], mp.pilot[k])).ln() as f64;
                 lr += r;
                 lr2 += r * r;
                 let c = (y[k] * (mc.pilot[k] * sc)) * (prev[k] * (mp.pilot[k] * sp)).conj();
                 // unit weight per pilot: a pilot hit by interference cannot dominate
-                acc[(i >= half) as usize] += c / (c.norm() + 1e-20);
+                acc[(i >= half) as usize] += c / (c.norm_sqr().sqrt() + 1e-20);
                 kbar[(i >= half) as usize] += k as f64;
             }
             kbar[0] /= half.max(1) as f64;
@@ -1361,6 +1370,7 @@ impl Demodulator {
                 erased[l] = true;
                 slope = slope_before;
                 ys.push(vec![Complex32::new(0.0, 0.0); params.k_total]);
+                corrections.push(Correction::default());
                 track.push(phase, slope, n, 0.0);
                 continue;
             }
@@ -1368,23 +1378,20 @@ impl Demodulator {
             reference = Some(l);
             typical_coherence = Some(typical_coherence.map_or(coherence, |t| 0.8 * t + 0.2 * coherence));
             let dp = (acc[0] + acc[1]).arg() as f64 + ds * (kref - 0.5 * (kbar[0] + kbar[1]));
-            rotate_linear(&mut y, dp, ds, kref);
             // gain steps of the receiver (AGC): the symbols keep the gain of the P2 symbol, so
             // that the pilots can be interpolated in time. Only steps well above the channel's
             // drift (0.5 dB) and the estimation noise are corrected.
             let m = common.len().max(2) as f64;
             let mean = lr / m;
             let stderr = ((lr2 / m - mean * mean).max(0.0) / (m - 1.0)).sqrt();
-            if mean.abs() > (0.5 / 20.0 * std::f64::consts::LN_10).max(4.0 * stderr) {
-                let g = mean.exp() as f32;
-                y.iter_mut().for_each(|v| *v *= g);
-            }
+            let step = mean.abs() > (0.5 / 20.0 * std::f64::consts::LN_10).max(4.0 * stderr);
             phase += dp;
             slope += ds;
+            corrections.push(Correction { phase, slope: slope - applied, gain: if step { mean.exp() as f32 } else { 1.0 } });
             track.push(phase, slope, n, coherence);
             ys.push(y);
         }
-        Ok(Some((ys, track, erased)))
+        Ok(Some((Symbols { ys, corrections }, track, erased)))
     }
 
     /// Frequency and sample clock loops, and the position of the next frame.
@@ -1436,6 +1443,39 @@ fn symbol_spectrum(fft: &SymbolFft, x: &[Complex32], k_total: usize) -> Vec<Comp
 /// Range of the P2 data cells and the origin of all cells of a frame with it.
 type CellOrigin = (std::ops::Range<usize>, Arc<Vec<u32>>);
 
+/// Phase, phase slope over the carriers (rad/carrier) and gain that refer a symbol to the P2 symbol.
+#[derive(Clone, Copy)]
+struct Correction {
+    phase: f64,
+    slope: f64,
+    gain: f32,
+}
+
+impl Default for Correction {
+    fn default() -> Self {
+        Correction { phase: 0.0, slope: 0.0, gain: 1.0 }
+    }
+}
+
+/// Spectra of all symbols of a frame and the corrections still to be applied to them.
+struct Symbols {
+    ys: Vec<Vec<Complex32>>,
+    corrections: Vec<Correction>,
+}
+
+impl Symbols {
+    fn corrected(self, kref: f64) -> Vec<Vec<Complex32>> {
+        let Symbols { mut ys, corrections } = self;
+        ys.par_iter_mut().zip(corrections).for_each(|(y, c)| {
+            rotate_linear(y, c.phase, c.slope, kref);
+            if c.gain != 1.0 {
+                y.iter_mut().for_each(|v| *v *= c.gain);
+            }
+        });
+        ys
+    }
+}
+
 /// A demodulated frame for the equaliser stage.
 struct EqJob {
     /// See `Demodulator::time_smoothing`.
@@ -1445,8 +1485,7 @@ struct EqJob {
     /// Data cells of the P2 symbols and their channel state, equalised with the P2 pilots.
     p2_cells: (Vec<Complex32>, Vec<f32>),
     config: Arc<FrameConfig>,
-    /// All symbols of the frame referred to the P2 symbol.
-    ys: Vec<Vec<Complex32>>,
+    symbols: Symbols,
     /// Mean channel delay from the P2 pilots.
     delay: f32,
     /// P2 cells of every P2 symbol after the L1 signalling.
@@ -1460,7 +1499,8 @@ impl EqJob {
     /// noise of typical data symbols over frames. Returns the frame and the pilot signal and
     /// noise power of every data symbol.
     fn equalise(self, symbol_noise: &mut Option<f64>) -> (FrameCells, Vec<(f64, f64)>) {
-        let EqJob { mut frame, p2_cells, config, ys, delay, p2_data, erased, new_lock, time_smoothing } = self;
+        let EqJob { mut frame, p2_cells, config, symbols, delay, p2_data, erased, new_lock, time_smoothing } = self;
+        let ys = symbols.corrected(config.params.k_total as f64 / 2.0);
         if new_lock {
             *symbol_noise = None;
         }
