@@ -10,7 +10,20 @@
 
 ## Performance
 
-Evaluated on an Intel Core Ultra 7 270K Plus (24 cores) against two open-source DVB-T2 receivers across a 20 s clean 8 MHz 256-QAM recording (23.5–25.9 dB MER), 37 off-air recordings, and the 80 official DVB-T2 V&V reference streams:
+The receiver schedules mixing, resampling and the FFT for each data symbol as its samples arrive. The worker pool prioritizes these jobs and equalization over decoding earlier frames. The decoder uses packed cells and 8-bit LDPC messages.
+
+The following file benchmarks include startup time for a 20 s recording at 10 MS/s (32K FFT, 256-QAM, rate 3/5).
+
+| Processor | Strong signal (25 dB MER) | Near threshold (18 dB MER) |
+| --- | ---: | ---: |
+| Core Ultra 7 270K Plus (24 cores) | 1.05 s | 1.8 s |
+| RK3572 (8 cores) | 16.2 s | Slower than real time |
+
+The RK3572 kept up with playback down to about 22.5 dB MER in this mode. Weaker signals required more LDPC iterations. Live input on this board has yet to be tested.
+
+### Original benchmark
+
+The following results and the linked comparison predate these changes. The original decoder was evaluated on an Intel Core Ultra 7 270K Plus (24 cores) against two open-source DVB-T2 receivers across a 20 s clean 8 MHz 256-QAM recording (23.5–25.9 dB MER), 37 off-air recordings, and the 80 official DVB-T2 V&V reference streams:
 
 | Decoder | Decode time (20 s input) | CPU time | TS packets (37 recordings) | V&V streams decoded |
 | --- | ---: | ---: | ---: | ---: |
@@ -18,11 +31,11 @@ Evaluated on an Intel Core Ultra 7 270K Plus (24 cores) against two open-source 
 | DecDVB-T 0.5.2 | 6.2 s | **9.4 s** | 5,135,642 | 16 / 80 |
 | OnAir 4.2.0 | 7.9 s | 58.3 s | 7,095,097 | 28 / 80 |
 
-`dvbt2` also achieves a 1–3 dB lower SNR threshold in AWGN and higher Doppler tolerance. Full methodology and results are in [Decoder comparison](docs/decoder-comparison.md).
+The original decoder also achieved a 1–3 dB lower SNR threshold in AWGN and higher Doppler tolerance. Full methodology and results are in [Decoder comparison](docs/decoder-comparison.md).
 
 ## Build and CLI usage
 
-Requires Rust 1.88 or newer. By default, `x86_64` builds target the host CPU instruction set (see [.cargo/config.toml](.cargo/config.toml)):
+Requires Rust 1.88 or newer. By default, builds use the target's baseline CPU instruction set (see [.cargo/config.toml](.cargo/config.toml)):
 
 ```sh
 cargo build --release
@@ -59,6 +72,8 @@ cargo run --release -p teletext --example ttx -- file.ts
 ## Library
 
 The `dvbt2` crate exposes `Demodulator`, `PushDemodulator` (incremental callback API), and `PlpDecoder` without hardware or GUI dependencies. Synthetic signal generation and decoding examples are in [examples/](examples/).
+
+If you read `FrameCells` directly, use `frame.cells[i].value()` and `frame.cells[i].csi()` for the equalized sample and channel state. Each `Cell` packs both into four bytes. The `origin` field now uses `Arc<Vec<u32>>`.
 
 ```sh
 cargo doc --no-deps -p dvbt2 --all-features --open
